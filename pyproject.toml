@@ -1,0 +1,67 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pogoro"
+version = "0.5.0"
+description = "Python SDK for Pogoro: run commands and Python functions on remote CPUs and GPUs with one call"
+readme = "README.md"
+requires-python = ">=3.9"
+# Stdlib only. Extras below are optional and imported lazily.
+dependencies = []
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Pogoro" }]
+keywords = ["pogoro", "pgr", "jobs", "distributed", "compute", "remote", "gpu", "serverless"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Operating System :: OS Independent",
+    "Intended Audience :: Developers",
+    "Topic :: System :: Distributed Computing",
+]
+
+[project.urls]
+Homepage = "https://pogoro.net"
+Repository = "https://github.com/Pogoro-dev-1/pogoro-sdk-python"
+Issues = "https://github.com/Pogoro-dev-1/pogoro-sdk-python/issues"
+
+[project.optional-dependencies]
+# Ship closures and arbitrary arguments with pogoro.remote.
+remote = ["cloudpickle>=2.2"]
+# The "pogoro" joblib backend (pogoro.joblib).
+joblib = ["joblib>=1.3", "cloudpickle>=2.2"]
+# A progress bar for run_many in notebooks and terminals.
+progress = ["tqdm"]
+# Relayed transfer of job inputs (pogoro.relay): X25519, AES-256-GCM and Ed25519.
+relay = ["cryptography>=41"]
+
+[tool.setuptools]
+packages = ["pogoro"]
+
+[tool.setuptools.package-data]
+# The CUDA library table (pogoro/cuda_libs.py reads it).
+pogoro = ["cuda_libs.json", "py.typed"]
+
+[tool.mypy]
+python_version = "3.10"  # the oldest mypy 2 checks; the package supports 3.9
+strict = true
+
+# Optional libraries, imported only when used; they ship no type information.
+[[tool.mypy.overrides]]
+module = ["cloudpickle", "cloudpickle.*", "joblib", "joblib.*", "tqdm", "tqdm.*", "tomli", "torch", "torch.*",
+          "onnx", "onnx.*", "onnxruntime", "onnxruntime.*"]
+ignore_missing_imports = true
+
+# The CUDA fallback patches untyped third-party modules (torch, CuPy, ...) at
+# run time and is shipped to jobs as one file; it is checked by its tests, not
+# by mypy.
+[[tool.mypy.overrides]]
+module = ["pogoro.accel"]
+ignore_errors = true

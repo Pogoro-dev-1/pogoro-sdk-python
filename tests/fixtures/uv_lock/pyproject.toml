@@ -1,0 +1,19 @@
+[project]
+name = "demo"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = [
+  "click",
+  "colorama; sys_platform == 'win32'",
+  "tomli; python_version < '3.11'",
+  "requests[socks]",
+  "mylib",
+  "iniconfig @ git+https://github.com/pytest-dev/iniconfig@v2.0.0",
+]
+[project.optional-dependencies]
+fast = ["idna"]
+[tool.uv.sources]
+mylib = { path = "../mylib" }
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
