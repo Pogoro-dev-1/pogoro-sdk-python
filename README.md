@@ -233,7 +233,9 @@ them as `pgr-pkgs-...` artifacts in your project; later GPU jobs with the same
 packages reuse those artifacts instead of installing again, and GPU jobs of one
 client that need the same packages share one setup job while it runs. The setup job
 is sent with the GPU job's idempotency key plus `:setup`, so a retried submit
-gets the same setup job back. **These artifacts are written by the host that
+gets the same setup job back (if that one failed or was cancelled, the next is
+sent as `:setup:2`, and so on). A setup job is cancelled only when the GPU
+submit that needed it was definitely refused and no other job waits for it. **These artifacts are written by the host that
 ran the setup job**, and Pogoro cannot check that host's work: a dishonest
 setup host could plant code that later GPU jobs with those packages run. See
 [SECURITY.md](https://github.com/Pogoro-dev-1/pogoro-sdk-python/blob/main/SECURITY.md).
@@ -253,12 +255,15 @@ batches = embed.run_many([batch1, batch2, batch3], parallel=3)
 - `max_cost_usd`: the most all of them may cost together. Past it nothing
   more starts and the running jobs are cancelled.
 - `keep_going=True`: an error takes that item's place in the results instead
-  of stopping the rest.
+  of stopping the rest. Without it, an item's error (a refused submit, a 404)
+  stops new submits and is raised once the running jobs finish; only a
+  timeout, the budget or an interrupt cancels the running jobs.
 - `on_done(index, result)`: called as each job ends.
 
 Results come back in the order given. Each item is a command, or a dict with
 `"command"` and settings for that item only. If the API key is at its limit of
-jobs at once, `run_many` waits for one to finish instead of failing. A passing
+jobs at once, `run_many` waits for one to finish (until that item's
+`timeout`) instead of failing. A passing
 failure of one item (a dropped connection, a timeout, 429, 5xx) is ridden out
 for that item, under its key, and never cancels the batch.
 
@@ -392,15 +397,19 @@ job.replayed    # True when this key had already made this job
 
 - Keys are kept for 24 hours, per account. The same key with a different job
   raises `pogoro.IdempotencyKeyReused` and submits nothing.
+- A key may not end in `:setup`, `:setup:N` or `:cpu` (`ValueError`): those
+  endings are reserved for the keys the SDK derives from yours.
 - A refused submit (a 4xx) is not kept, so its key can be used again.
 - When a GPU submit is refused and the job goes to CPUs, the CPU job is sent
   with the same key (the refused submit stored nothing). When a GPU submit is
   answered `IdempotencyKeyReused`, the CPU body is sent with that key once, so
   the retry of a call that fell back earlier gets its CPU job back.
-- A GPU job's setup job is sent with the key plus `:setup`. One edge remains:
-  retrying with your own key after that setup job has finished (say after a
-  restart) sends a body that no longer waits for it, and so can raise
-  `IdempotencyKeyReused`; use a new key then.
+- A GPU job's setup job is sent with the key plus `:setup`. Retrying with your
+  own key after that setup job has finished (say after a restart) builds a
+  body that no longer waits for it; the SDK then finds the setup job by its
+  key and sends the body that waited for it, so the retry gets its job back.
+  One edge remains: a retry whose packages or options changed is a different
+  job and raises `IdempotencyKeyReused`; use a new key then.
 - In `run_many`, give each item its own key in its dict.
 - `client.submit(body, idempotency_key=...)` sends a body from `prepare` or
   `plan` the same way.
@@ -462,12 +471,14 @@ pass it by one read's worth before it is cancelled; it raises
   (`WaitTimeout`), when you interrupt it (Ctrl-C, or cancelling the asyncio
   task), or when it passes `max_cost_usd`. Nothing else cancels it: a status
   read that fails for a passing reason (a dropped connection, a timeout, 429,
-  5xx) is tried again with backoff until the timeout, and an error such as
+  5xx, an answer that is cut off or not a job) is tried again with backoff
+  until the timeout (each read ends by it), and an error such as
   401, 403 or 404 is raised without cancelling. Cancelling a job that already
   finished is not an error.
 - A failed job is returned, not raised: check `r.ok` or call
   `r.raise_for_status()`. `r.output` keeps the last 1 MiB of output
-  (`max_output_bytes`), and `r.truncated` says when it was cut.
+  (`max_output_bytes`), and `r.truncated` says when it was cut. It is always
+  one contiguous piece; a single chunk larger than that keeps its own tail.
 - A failed log read never fails or cancels the job; logs are best effort.
 - Reads are retried on 429, 502, 503 and 504 and on connection errors and
   timeouts, with backoff that honors `Retry-After` seconds up to `retry_max`
@@ -551,8 +562,8 @@ like `pgr run --upload LOCAL=PATH`. `submit(body, uploads=...)` takes it too.
 - Delivery is bounded: 6 hours in all, and a relay stream is dropped after 60 s
   with nothing moving either way. Past 6 hours, durable inputs are left to the
   store copy and direct ones raise `PogoroError` with code `relay_timeout`.
-  When delivery fails or you interrupt it, the job is cancelled and the error
-  carries `details["job_id"]`.
+  When delivery fails or you interrupt it, the job is cancelled at once, the
+  store copy is stopped, and the error carries `details["job_id"]`.
 - Only inputs travel this way: outputs come back through the store. The SDK
   uses the TLS path every relay serves, not QUIC.
 - **Trust model.** The coordinator is trusted: it names the relays, signs the
@@ -687,7 +698,8 @@ The cell runs on its own, so it sees none of the notebook's variables.
 `pogoro.aio.AsyncClient` has every method of `Client` as a coroutine. `wait`,
 `follow`, `invoke` and `logs` poll with `asyncio.sleep`, `run_each` is an
 async generator, and the rest run the synchronous call in a worker thread.
-Cancelling a task in `follow` or `invoke` cancels the job.
+Cancelling a task in `follow` or `invoke` cancels the job, also while
+`invoke` is still submitting it.
 
 ## Types
 
@@ -707,9 +719,12 @@ API errors raise `pogoro.PogoroError` with `status`, `code` and `message`.
 pid = client.default_project_id()
 art = client.upload_file(pid, "data.bin", "data.bin")
 client.list_artifacts(project_id=pid)          # newest first, with size_bytes and digest
-client.download_file(art, "copy.bin")          # streamed to disk
+client.download_file(art, "copy.bin")          # streamed to disk, checked against size and SHA-256
 data = client.download_artifact(art, max_bytes=16 << 20)
 ```
+
+A download cut off on the way raises `PogoroError` (`connection`), and
+`download_file` leaves no file behind when it fails.
 
 ## Security
 
