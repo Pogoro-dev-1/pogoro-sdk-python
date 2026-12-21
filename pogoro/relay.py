@@ -55,6 +55,7 @@ import ssl
 import struct
 import threading
 import time
+import urllib.parse
 import uuid
 from dataclasses import dataclass
 from typing import (TYPE_CHECKING, Any, Awaitable, BinaryIO, Callable, Dict, Iterable, List, Mapping, Optional,
@@ -136,6 +137,8 @@ JOIN_TIMEOUT_S = 90.0
 PROBE_TIMEOUT_S = 3.0
 # Seconds a relay stream may go with nothing moving either way.
 IDLE_TIMEOUT_S = 60.0
+# How long a failed delivery waits for the store copy to stop.
+COPY_STOP_WAIT_S = 5.0
 # The longest a whole delivery may take.
 DELIVERY_TIMEOUT_S = 6 * 3600.0
 ROUNDS = 3
@@ -1177,6 +1180,11 @@ def _run(coro_fn: Callable[[], Awaitable[T]]) -> T:
 
 # ------------------------------------------------------------ the sender ---
 
+def _q(part: Any) -> str:
+    """One URL path segment, quoted."""
+    return urllib.parse.quote(str(part), safe="")
+
+
 def upload_name(local: str, hexdigest: str) -> str:
     """The artifact name of an uploaded file, as `pgr run --upload` names it:
     its own name made safe and the start of its SHA-256."""
@@ -1248,6 +1256,7 @@ class Transfer:
         self._stored = False
         self._copy: Optional[threading.Thread] = None
         self._copy_started = False
+        self._stop_copy: threading.Event = threading.Event()
 
     @property
     def inputs(self) -> List[Dict[str, Any]]:
@@ -1370,6 +1379,8 @@ class Transfer:
 
         def copy() -> None:
             for u, created in pending:
+                if self._stopper().is_set():
+                    return
                 try:
                     with open(u.local, "rb") as f:
                         client._send_artifact(created, f, u.size, u.sha256)
@@ -1380,31 +1391,44 @@ class Transfer:
         self._copy.start()
 
     # -- after the submit --------------------------------------------------
+    def _stopper(self) -> threading.Event:
+        """The event that stops the store copy (made on first use)."""
+        ev: Optional[threading.Event] = self.__dict__.get("_stop_copy")
+        if ev is None:
+            ev = self.__dict__.setdefault("_stop_copy", threading.Event())
+        assert ev is not None
+        return ev
+
     def deliver(self, client: "Client", job: "Job", timeout: Optional[float] = None) -> "Job":
         """Stream the inputs to whichever host holds the job (relay), and wait
         for the durable store copy; returns the job marked with the path.
 
         Delivery is bounded: by `timeout`, else DELIVERY_TIMEOUT_S (6 h; past
         it, durable inputs are left to the store copy), and each relay stream
-        by IDLE_TIMEOUT_S with nothing moving either way. When delivery fails or is interrupted (KeyboardInterrupt),
-        the job is cancelled, since it would only wait for inputs that never
-        come, and the error names it (`details["job_id"]`)."""
+        by IDLE_TIMEOUT_S with nothing moving either way. When delivery fails
+        or is interrupted (KeyboardInterrupt), the job is cancelled at once (it
+        would only wait for inputs that never come), the store copy is
+        stopped, and the error names the job (`details["job_id"]`)."""
         if not self.relay:
             return dataclasses.replace(job, transfer="store", transfer_note=self.note) if self.uploads else job
         from .client import PogoroError
         deadline = time.monotonic() + (DELIVERY_TIMEOUT_S if timeout is None else timeout)
         try:
-            try:
-                path = _Sender(client, self, deadline).send(job.id)
-            finally:
-                if self._copy is not None:
-                    # Bounded by the client's transfer_timeout: it ends once it stops making progress.
-                    self._copy.join()
+            path = _Sender(client, self, deadline).send(job.id)
         except BaseException as e:
+            # Cancel first: the job would only wait for inputs that never come.
+            # Then stop the store copy (it ends after the file it is on), and
+            # wait for it only briefly.
             client._cancel_quietly(job.id)
+            self._stopper().set()
+            if self._copy is not None:
+                self._copy.join(COPY_STOP_WAIT_S)
             if isinstance(e, PogoroError) and "job_id" not in (e.details or {}):
                 e.details = dict(e.details or {}, job_id=job.id)
             raise
+        if self._copy is not None:
+            # Bounded by the client's transfer_timeout: it ends once it stops making progress.
+            self._copy.join()
         return dataclasses.replace(job, transfer=path, transfer_note=self.note)
 
 
@@ -1421,7 +1445,7 @@ class _Sender:
 
     def _report(self, job_id: str, path: str, fallback: str) -> None:
         try:
-            self.client._request("POST", f"/jobs/{job_id}/transfer",
+            self.client._request("POST", f"/jobs/{_q(job_id)}/transfer",
                                  {"direction": "input", "path": path, "bytes": 0, "fallback": fallback})
         except Exception:  # noqa: BLE001 - metrics only
             pass
@@ -1487,7 +1511,7 @@ class _Sender:
                 raise PogoroError(0, "relay_timeout", f"no host took the inputs of job {job_id} in time",
                                   {"job_id": job_id})
             try:
-                resp = self.client._exchange("POST", f"/jobs/{job_id}/relay-ticket",
+                resp = self.client._exchange("POST", f"/jobs/{_q(job_id)}/relay-ticket",
                                              {"relay": name, "direction": "input", "wait_s": TICKET_WAIT_S},
                                              timeout=max(self.client.timeout, TICKET_HTTP_TIMEOUT_S))[0]
             except PogoroError as e:
@@ -1497,7 +1521,7 @@ class _Sender:
             if resp:
                 return dict(resp)
             # 204: no host holds the job in receiving; still queued, or past it.
-            job = self.client._request("GET", f"/jobs/{job_id}") or {}
+            job = self.client._request("GET", f"/jobs/{_q(job_id)}") or {}
             if str(job.get("status") or "") not in AWAITING_INPUTS:
                 raise _InputsDone()
 

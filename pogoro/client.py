@@ -24,7 +24,7 @@ import urllib.request
 import uuid
 import warnings
 from collections import OrderedDict
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, TypeVar, Union
 
 from . import _env
 from .models import Job, LogChunk, LogPage, Result, format_usd
@@ -110,7 +110,7 @@ RETRY_STATUSES = frozenset({429, 502, 503, 504})
 KEYED_RETRY_STATUSES = RETRY_STATUSES | {500}
 IDEMPOTENCY_HEADER = "Idempotency-Key"
 REPLAYED_HEADER = "Idempotent-Replayed"
-_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_KEY_RE = re.compile(r"\A[A-Za-z0-9_.:-]{1,128}\Z")
 # Scopes a key gets from create_key unless others are named: enough for jobs,
 # remote functions (artifacts) and their secrets; never account:admin.
 DEFAULT_KEY_SCOPES = ("jobs:read", "jobs:write", "artifacts", "secrets")
@@ -124,6 +124,7 @@ TRANSFER_TIMEOUT = 60.0
 _TIMEOUTS = (TimeoutError, socket.timeout)
 _NETWORK_ERRORS = (urllib.error.URLError, ConnectionError, http.client.HTTPException, OSError) + _TIMEOUTS
 _NO_PICKLE = "a pogoro Client cannot be sent to a job; call pogoro.Client() inside the function"
+T = TypeVar("T")
 # Sizes for GPU code running on CPUs: Auto's size for a model on the CPU.
 FALLBACK_CPU, FALLBACK_RAM_MB = 4, 8192
 # The coordinator's size for a job that names none, and its smallest part.
@@ -204,6 +205,16 @@ def _storage_reason(e: BaseException) -> str:
     return str(e) if isinstance(e, (TimeoutError, socket.timeout, ConnectionError)) and str(e) else type(e).__name__
 
 
+def _storage_error_text(status: int, body: bytes) -> str:
+    """What a storage error says, without anything a store or proxy may have
+    echoed from the presigned URL (its signature): only an S3-style error
+    `<Code>`, else the status."""
+    m = re.search(rb"<Code>([A-Za-z0-9_.-]{1,64})</Code>", body or b"")
+    if m:
+        return f"storage answered HTTP {status} ({m.group(1).decode('ascii')})"
+    return f"storage answered HTTP {status}"
+
+
 def _redirect_refused(e: "urllib.error.HTTPError") -> "PogoroError":
     location = (e.headers.get("Location") if e.headers is not None else None) or ""
     target = urllib.parse.urlsplit(location).hostname or "another address"
@@ -213,11 +224,84 @@ def _redirect_refused(e: "urllib.error.HTTPError") -> "PogoroError":
                        "redirects, so nothing was sent there")
 
 
+def _expected_length(resp: Any) -> Optional[int]:
+    """The body length a response announced: Content-Length when it is there
+    and the body is not chunked, else None."""
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return None
+    if "chunked" in str(headers.get("Transfer-Encoding") or "").lower():
+        return None
+    value = headers.get("Content-Length")
+    try:
+        n = int(str(value).strip()) if value is not None else -1
+    except ValueError:
+        return None
+    return n if n >= 0 else None
+
+
+def _check_complete(resp: Any, got: int) -> None:
+    """Raise when fewer bytes arrived than the response announced (a read
+    with a size returns short at EOF instead of raising)."""
+    want = _expected_length(resp)
+    if want is not None and got < want:
+        raise PogoroError(0, "connection", f"the answer was cut off: {got} of {want} bytes arrived")
+
+
 def _read_capped(resp: Any, limit: int) -> bytes:
     raw: bytes = resp.read(limit + 1)
     if len(raw) > limit:
         raise PogoroError(0, "response_too_large", f"the answer is larger than {limit} bytes")
+    _check_complete(resp, len(raw))
     return raw
+
+
+# Waits longer than this are taken as this (about 30 days): a socket or a
+# deadline cannot overflow.
+MAX_TIMEOUT = 30 * 24 * 3600.0
+
+
+def _seconds(value: Any, name: str) -> float:
+    """A timeout in seconds: a number from 0 (negative is 0), at most MAX_TIMEOUT."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a number of seconds")
+    v = float(value)
+    if math.isnan(v):
+        raise ValueError(f"{name} must be a number of seconds, not NaN")
+    return min(max(v, 0.0), MAX_TIMEOUT)
+
+
+def _model(make: Callable[[Any], T], data: Any, what: str) -> T:
+    """`make(data)` for an API answer; PogoroError `invalid_response` when the
+    answer does not have the shape the API promises."""
+    if not isinstance(data, dict):
+        raise PogoroError(200, "invalid_response", f"the server's {what} is not an object")
+    try:
+        return make(data)
+    except (TypeError, ValueError, KeyError, AttributeError) as e:
+        raise PogoroError(200, "invalid_response", f"the server's {what} is malformed ({e})") from None
+
+
+_INT_FIELDS = ("cpu", "ram_mb", "timeout_s", "attempt", "estimated_cost_micros", "running_cost_micros")
+
+
+def _job(data: Any) -> Job:
+    """A Job from an API answer, checked: an id and a status (strings) and
+    whole numbers where the API sends them."""
+    def make(d: Dict[str, Any]) -> Job:
+        if not isinstance(d.get("id"), str) or not d.get("id") or not isinstance(d.get("status"), str):
+            raise ValueError("no id or status")
+        d = dict(d)
+        for f in _INT_FIELDS:
+            v = d.get(f)
+            if v is None:
+                d.pop(f, None)
+            elif isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                raise ValueError(f"{f} is not a number")
+            else:
+                d[f] = int(v)
+        return Job.from_api(d)
+    return _model(make, data, "job")
 
 
 def _tls_refused(e: BaseException) -> bool:
@@ -236,6 +320,8 @@ def _transient(e: "PogoroError") -> bool:
     5xx), so a wait goes on through it instead of giving up."""
     if e.code in NO_RETRY_CODES:
         return False
+    if e.code == "invalid_response":  # a garbled answer (a proxy's page, a cut-off body)
+        return True
     return (e.status == 0 and e.code == "connection") or e.status == 429 or 500 <= e.status <= 599
 
 
@@ -309,8 +395,13 @@ class Client:
         self.base_url = check_server_url(server, allow_insecure=allow_insecure)
         self._token = tok
         self.allow_insecure = bool(allow_insecure)
-        self.timeout = timeout
-        self.transfer_timeout = transfer_timeout
+        self.timeout = _seconds(timeout, "timeout")
+        self.transfer_timeout = _seconds(transfer_timeout, "transfer_timeout")
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+            raise ValueError("max_retries must be a whole number from 0")
+        for name, value in (("retry_base", retry_base), ("retry_max", retry_max)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be a finite number of seconds from 0")
         self.max_retries = max_retries
         self.retry_base = retry_base
         self.retry_max = retry_max
@@ -319,6 +410,8 @@ class Client:
             gpu_enabled = _env.getenv("GPU_ENABLED").lower() in ("1", "true", "yes", "on")
         self.gpu_enabled = bool(gpu_enabled)
         self._setups = _Setups()
+        self._transfers: "OrderedDict[str, Tuple[Any, _relay.Transfer]]" = OrderedDict()
+        self._transfers_lock = threading.Lock()
 
     # -- transport ---------------------------------------------------------
     def _request(self, method: str, path: str, body: Optional[Dict[str, Any]] = None,
@@ -327,9 +420,15 @@ class Client:
 
     def _exchange(self, method: str, path: str, body: Optional[Dict[str, Any]] = None,
                   query: Optional[Dict[str, Any]] = None,
-                  idempotency_key: str = "", timeout: Optional[float] = None) -> Tuple[Any, Any]:
+                  idempotency_key: str = "", timeout: Optional[float] = None,
+                  deadline: Optional[float] = None, attempts: Optional[List[int]] = None) -> Tuple[Any, Any]:
         """(decoded body, response headers). A request with `idempotency_key` is
-        retried like a GET, since a repeat cannot make a second job."""
+        retried like a GET, since a repeat cannot make a second job.
+
+        With `deadline` (time.monotonic()), no try starts or waits past it.
+        `attempts`, when given, gets one entry per try: 1, 2, ..., and then 0
+        for each try whose answer was lost or a 5xx (the server may have acted
+        on it), so `0 in attempts` means an earlier try is in doubt."""
         url = self.base_url + "/v1" + path
         if query:
             url += "?" + urllib.parse.urlencode(query)
@@ -346,10 +445,16 @@ class Client:
         safe = method == "GET" or bool(idempotency_key)
         statuses = KEYED_RETRY_STATUSES if idempotency_key else RETRY_STATUSES
         attempt = 0
+        limit = self.timeout if timeout is None else _seconds(timeout, "timeout")
         while True:
             retry_after = None
+            if attempts is not None:
+                attempts.append(attempt + 1)
+            wait_for = limit
+            if deadline is not None:
+                wait_for = min(limit, max(0.05, deadline - time.monotonic()))
             try:
-                with _OPENER.open(req, timeout=self.timeout if timeout is None else timeout) as resp:
+                with _OPENER.open(req, timeout=wait_for) as resp:
                     raw = _read_capped(resp, MAX_RESPONSE_BYTES)
                     headers = resp.headers
                     status = resp.status
@@ -361,19 +466,26 @@ class Client:
                 e.close()
                 retryable = e.code in statuses and (safe or e.code == 429) and err.code not in NO_RETRY_CODES
                 retry_after = _retry_after(e.headers.get("Retry-After"))
+                if attempts is not None and e.code >= 500:
+                    attempts.append(0)
             except _NETWORK_ERRORS as e:
                 if _tls_refused(e):
                     # A certificate that does not verify is not passing: never retried or waited out.
                     raise PogoroError(0, "tls", f"the server's TLS certificate did not verify: {e}") from None
+                if attempts is not None:
+                    attempts.append(0)
                 if not safe:
                     raise PogoroError(0, "connection", str(e) or type(e).__name__) from None
                 err, retryable = PogoroError(0, "connection", str(e) or type(e).__name__), True
             if not retryable or attempt >= self.max_retries:
                 raise err
-            delay = min(self.retry_max, self.retry_base * (2 ** attempt))
+            delay = min(self.retry_max, self.retry_base * (2 ** min(attempt, 30)))
             # Retry-After is honoured up to retry_max: a server or proxy cannot stall the client longer.
             wait = max(delay, retry_after) if retry_after is not None else delay * random.uniform(0.5, 1.0)
-            self._sleep(min(wait, self.retry_max))
+            wait = min(wait, self.retry_max)
+            if deadline is not None and time.monotonic() + wait >= deadline:
+                raise err
+            self._sleep(wait)
             attempt += 1
 
     # -- jobs --------------------------------------------------------------
@@ -457,7 +569,8 @@ class Client:
 
         The old form `run(image, command)` still works.
         """
-        transfer = self._transfer(uploads, transport, inputs_mode, options)
+        key = check_idempotency_key(idempotency_key) if idempotency_key is not None else new_idempotency_key()
+        transfer = self._transfer(uploads, transport, inputs_mode, options, key=key)
         if transfer is not None:
             options["inputs"] = list(options.get("inputs") or []) + transfer.inputs
         if legacy_command is not None:
@@ -466,7 +579,6 @@ class Client:
             if not isinstance(command, str):
                 raise TypeError("run(image, command): image must be a string")
             image, command = command, legacy_command
-        key = check_idempotency_key(idempotency_key) if idempotency_key is not None else new_idempotency_key()
         if parts is not None or any(k in options for k in SPLIT_OPTIONS):
             warnings.warn(SPLIT_CHOICE_GONE, DeprecationWarning, stacklevel=2)
             for k in SPLIT_OPTIONS:
@@ -542,15 +654,20 @@ class Client:
         too: the uploads' inputs are added to the body's."""
         key = check_idempotency_key(idempotency_key) if idempotency_key is not None else new_idempotency_key()
         body = dict(body)
-        transfer = self._transfer(uploads, transport, inputs_mode, body)
+        transfer = self._transfer(uploads, transport, inputs_mode, body, key=key)
         if transfer is not None:
             body["inputs"] = list(body.get("inputs") or []) + transfer.inputs
         return self._submit(body, key=key, relay=transfer)
 
     def _transfer(self, uploads: Union[Mapping[str, str], Iterable[Tuple[str, str]], None], transport: str,
-                  inputs_mode: Optional[str], options: Mapping[str, Any]) -> Optional["_relay.Transfer"]:
+                  inputs_mode: Optional[str], options: Mapping[str, Any],
+                  key: str = "") -> Optional["_relay.Transfer"]:
         """How `uploads` reach the job (see `run`): checked and hashed now, and
-        for relay or auto, the relay list fetched, verified and ranked."""
+        for relay or auto, the relay list fetched, verified and ranked.
+
+        A submit sent again with the same idempotency key (run_many after a
+        passing failure or a key limit) reuses the same transfer, so its body
+        (the relay key included) is the same and the coordinator replays it."""
         if transport not in _relay.TRANSPORTS:
             raise ValueError("transport must be 'store', 'relay' or 'auto'")
         if inputs_mode is not None:
@@ -567,36 +684,63 @@ class Client:
             return None
         files = _relay.uploads_of(uploads)
         project = str(options.get("project_id") or self.default_project_id())
-        t = _relay.Transfer(transport, inputs_mode or _relay.INPUTS_DURABLE, files, project)
+        mode = inputs_mode or _relay.INPUTS_DURABLE
+        sig = (transport, mode, project, tuple((u.local, u.job_path, u.sha256) for u in files))
+        with self._transfers_lock:
+            known = self._transfers.get(key) if key else None
+            if known is not None and known[0] == sig:
+                self._transfers.move_to_end(key)
+                return known[1]
+        t = _relay.Transfer(transport, mode, files, project)
         try:
             t.plan(self, stored_inputs=bool(options.get("inputs")))
         except _relay.RelayError as e:
             raise PogoroError(0, "relay", str(e)) from None
+        if key:
+            with self._transfers_lock:
+                self._transfers[key] = (sig, t)
+                while len(self._transfers) > 256:
+                    self._transfers.popitem(last=False)
         return t
 
     def _submit(self, body: Dict[str, Any], setup_job: str = "", *, key: str = "", fallback: str = "",
-                relay: Optional["_relay.Transfer"] = None) -> Job:
+                relay: Optional["_relay.Transfer"] = None, attempts: Optional[List[int]] = None) -> Job:
         """POST /v1/jobs. A job that waits for `setup_job` tells the client's
         setup bookkeeping whether it was sent (the setup job is then needed) or
-        not (the setup job may be cancelled, see _Setups)."""
+        definitely refused (the setup job may be cancelled, see _Setups); after
+        a lost or garbled answer the job may be stored, so nothing is cancelled.
+
+        A GPU body sent without a setup job (its packages were stored) that is
+        answered `idempotency_key_reused` is sent again as the body that waited
+        for the setup job an earlier submit with this key made (see
+        _Setups.recover), so a redelivery gets its job back."""
+        keyed = bool(key)
+        key = key or new_idempotency_key()
+        recovered = False
+        tries: List[int] = [] if attempts is None else attempts
         try:
             if relay is not None:
                 try:
                     body = relay.attach(self, body)
                 except _relay.RelayError as e:
                     raise PogoroError(0, "relay", str(e)) from None
-            data, headers = self._exchange("POST", "/jobs", body, idempotency_key=key or new_idempotency_key())
+            try:
+                data, headers = self._exchange("POST", "/jobs", body, idempotency_key=key, attempts=tries)
+            except IdempotencyKeyReused:
+                got = self._setups.recover(self, key, body) if keyed and not setup_job else None
+                if got is None:
+                    raise
+                data, headers, setup_job = got
+                recovered = True
         except BaseException as e:
-            if setup_job:
-                # A key limit on jobs at once, or a passing failure, is tried again
-                # (run_many, or the caller with the same key), with the same setup job.
-                later = (isinstance(e, KeyLimitExceeded) and e.limit == "concurrent_jobs") or \
-                    (isinstance(e, PogoroError) and _transient(e))
-                self._setups.release(self, setup_job, used=False, give_up=not later)
+            if setup_job and not recovered:
+                # A refusal after a try whose answer was lost is in doubt: that
+                # try may have stored the job, so its setup job is kept.
+                self._setups.release(self, setup_job, used=False, give_up=_refused(e) and 0 not in tries)
             raise
-        if setup_job:
+        if setup_job and not recovered:
             self._setups.release(self, setup_job, used=True, give_up=False)
-        job = Job.from_api(data)
+        job = _job(data)
         replayed = str((headers or {}).get(REPLAYED_HEADER) or "").strip().lower() == "true"
         if fallback or replayed or setup_job:
             job = dataclasses.replace(job, fallback=fallback, replayed=replayed, setup_job=setup_job)
@@ -779,9 +923,7 @@ class Client:
                cancel_on_exit: bool = True) -> Result:
         """Wait for a submitted job while reading its logs; see `invoke`."""
         limit = None if max_cost_usd is None else int(round(max_cost_usd * 1_000_000))
-        out: List[str] = []
-        size = 0
-        truncated = False
+        out = _Tail(max_output_bytes)
         seq = 0
 
         def drain() -> None:
@@ -792,16 +934,12 @@ class Client:
                 pass
 
         def _drain() -> None:
-            nonlocal seq, size, truncated
+            nonlocal seq
             for chunk in self.logs(job_id, after_seq=seq):
                 seq = max(seq, chunk.seq)
                 if on_log is not None:
                     on_log(chunk.text)
-                out.append(chunk.text)
-                size += len(chunk.text.encode("utf-8", "replace"))
-                while size > max_output_bytes and len(out) > 1:
-                    size -= len(out.pop(0).encode("utf-8", "replace"))
-                    truncated = True
+                out.add(chunk.text)
 
         try:
             job = self.wait(job_id, timeout=timeout, max_cost_micros=limit, on_poll=lambda _j: drain())
@@ -820,11 +958,7 @@ class Client:
                 self._cancel_quietly(job_id)
             raise
         drain()  # the last lines can land after the final status
-        text = "".join(out)
-        if len(text.encode("utf-8", "replace")) > max_output_bytes:
-            text = text.encode("utf-8", "replace")[-max_output_bytes:].decode("utf-8", "ignore")
-            truncated = True
-        return Result(job=job, output=text, truncated=truncated)
+        return Result(job=job, output=out.text(), truncated=out.truncated)
 
     def run_many(self, commands: Iterable[Any], *, parallel: int = 4, timeout: float = 3600.0,
                  max_cost_usd: Optional[float] = None, keep_going: bool = False,
@@ -841,11 +975,13 @@ class Client:
         per job. `max_cost_usd` caps the total: once the jobs that finished cost
         more, nothing more starts, the running ones are cancelled and
         `BudgetExceeded` is raised. A job refused because the API key is at its
-        limit of jobs at once is submitted again when one finishes, so
-        `parallel` may be set higher than that limit. A failed job is a Result
-        like any other; an error (a refused submit, a timeout) is raised after the
-        others are cancelled, or, with `keep_going=True`, put in its place while
-        the rest run. A passing failure (a dropped connection, a timeout, 429,
+        limit of jobs at once is submitted again when one finishes (until the
+        job's `timeout`), so `parallel` may be set higher than that limit. A
+        failed job is a Result like any other. An error is raised once the
+        running jobs end, or, with `keep_going=True`, put in its place while the
+        rest run: a timeout or an interrupt cancels the running jobs first, and
+        any other error (a refused submit, a 404) stops new submits and lets the
+        running jobs finish. A passing failure (a dropped connection, a timeout, 429,
         5xx) is not an error: the submit is sent again with the same key and the
         status read again, up to the job's `timeout`, and nothing is cancelled.
         `on_done(index, result)` is called as each one ends.
@@ -901,7 +1037,11 @@ class Client:
             pass
 
     def get(self, job_id: str) -> Job:
-        return Job.from_api(self._request("GET", f"/jobs/{_q(job_id)}"))
+        return _job(self._request("GET", f"/jobs/{_q(job_id)}"))
+
+    def _get_by(self, job_id: str, deadline: float) -> Job:
+        """`get`, with its tries bounded by `deadline` (a wait's)."""
+        return _job(self._exchange("GET", f"/jobs/{_q(job_id)}", deadline=deadline)[0])
 
     def cancel(self, job_id: str) -> None:
         self._request("POST", f"/jobs/{_q(job_id)}/cancel")
@@ -909,7 +1049,9 @@ class Client:
     def list(self, *, limit: int = 50) -> List[Job]:
         """The newest `limit` jobs. The API has no cursor for /jobs."""
         data = self._request("GET", "/jobs", query={"limit": limit})
-        return [Job.from_api(j) for j in data.get("jobs") or []]
+        if not isinstance(data, dict) or not isinstance(data.get("jobs") or [], list):
+            raise PogoroError(200, "invalid_response", "the server's job list is malformed")
+        return [_job(j) for j in data.get("jobs") or []]
 
     def wait(self, job_id: str, *, timeout: float = 600.0, poll: float = 1.0, backoff: float = 1.5,
              max_poll: float = 15.0, max_cost_micros: Optional[int] = None,
@@ -925,11 +1067,12 @@ class Client:
         errors (401, 403, 404) are raised at once. wait never cancels the job,
         except for the budget.
         """
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + _seconds(timeout, "timeout")
         status = "unknown"
         while True:
             try:
-                job = self.get(job_id)
+                # Each read, retries included, ends by the deadline.
+                job = self._get_by(job_id, deadline)
             except PogoroError as e:
                 if not _transient(e):
                     raise
@@ -961,7 +1104,7 @@ class Client:
             query["after_seq"] = after_seq
             if part is not None:
                 query["part"] = int(part)
-            page = LogPage.from_api(self._request("GET", f"/jobs/{_q(job_id)}/logs", query=query))
+            page = _model(LogPage.from_api, self._request("GET", f"/jobs/{_q(job_id)}/logs", query=query), "log page")
             if not page.chunks:
                 return
             for chunk in page.chunks:
@@ -1008,11 +1151,11 @@ class Client:
         body = _key_limits(monthly_spend_limit_usd, daily_job_limit, concurrent_job_limit, expires_at)
         if name is not None:
             body["name"] = name
-        return self._request("PATCH", f"/keys/{urllib.parse.quote(key_id)}", body) or {}
+        return self._request("PATCH", f"/keys/{_q(key_id)}", body) or {}
 
     def delete_key(self, key_id: str) -> None:
         """Revoke a key at once; requests that use it then get 401."""
-        self._request("DELETE", f"/keys/{urllib.parse.quote(key_id)}")
+        self._request("DELETE", f"/keys/{_q(key_id)}")
 
     def billing(self) -> Dict[str, Any]:
         """Your account's billing summary in USD micros: plan, balance, usage this month
@@ -1179,19 +1322,43 @@ class Client:
         """Stream an artifact to the file `path` (written next to it first and
         moved into place when complete) and return its size in bytes. Only one
         block is held in memory, and a download is cut off only when it makes
-        no progress for `transfer_timeout` seconds."""
+        no progress for `transfer_timeout` seconds.
+
+        The file is checked against the artifact's listed size and SHA-256
+        (PogoroError `size_mismatch` or `digest_mismatch`, and `connection`
+        for a body cut off on the way); an artifact that lists neither (one
+        not complete yet) is refused (`invalid_response`)."""
+        rec = self._request("GET", f"/artifacts/{_q(artifact_id)}")
+        if not isinstance(rec, dict):
+            raise PogoroError(200, "invalid_response", "the server's artifact record is malformed")
+        digest, listed = rec.get("digest"), rec.get("size_bytes")
+        want_hex = digest[len("sha256:"):].lower() if isinstance(digest, str) and \
+            re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest) else None
+        want_size = listed if isinstance(listed, int) and not isinstance(listed, bool) and listed >= 0 else None
+        if want_hex is None and want_size is None:
+            raise PogoroError(200, "invalid_response", f"artifact {artifact_id} lists no size or SHA-256 to check "
+                              "the download against (it may not be complete yet)")
         req = urllib.request.Request(self._artifact_url(artifact_id), method="GET")
         target = pathlib.Path(path)
         tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.part")
         size = 0
+        h = hashlib.sha256()
         try:
             with self._storage_open(req) as resp, open(tmp, "wb") as f:
                 try:
                     for block in iter(lambda: resp.read(1 << 20), b""):
                         f.write(block)
+                        h.update(block)
                         size += len(block)
                 except _NETWORK_ERRORS as e:
                     raise PogoroError(0, "connection", _storage_reason(e)) from None
+                _check_complete(resp, size)
+            if want_size is not None and size != want_size:
+                raise PogoroError(0, "size_mismatch", f"artifact {artifact_id}: {size} bytes arrived, "
+                                  f"{want_size} are listed")
+            if want_hex is not None and h.hexdigest() != want_hex:
+                raise PogoroError(0, "digest_mismatch", f"artifact {artifact_id}: the file's SHA-256 is not the "
+                                  "listed one")
             os.replace(tmp, target)
         except BaseException:
             try:
@@ -1231,7 +1398,7 @@ class Client:
                 raise _redirect_refused(e) from None
             body = e.read(1 << 12)
             e.close()
-            raise PogoroError(e.code, "storage", body[:200].decode("utf-8", "replace")) from None
+            raise PogoroError(e.code, "storage", _storage_error_text(e.code, body)) from None
         except _NETWORK_ERRORS as e:
             raise PogoroError(0, "connection", _storage_reason(e)) from None
 
@@ -1245,7 +1412,43 @@ class Client:
                     raw = _read_capped(resp, max_bytes)
             except _NETWORK_ERRORS as e:
                 raise PogoroError(0, "connection", _storage_reason(e)) from None
+            _check_complete(resp, len(raw))
             return raw
+
+
+class _Tail:
+    """The last `limit` bytes of a job's output, kept as it arrives: whole
+    chunks while they fit, and of a chunk larger than `limit` only its tail,
+    cut at a UTF-8 character boundary. Only contiguous text is ever joined."""
+
+    def __init__(self, limit: int):
+        self.limit = max(0, int(limit))
+        self.parts: List[bytes] = []
+        self.size = 0
+        self.truncated = False
+
+    def add(self, text: str) -> None:
+        raw = text.encode("utf-8", "replace")
+        if len(raw) > self.limit:
+            raw = _utf8_tail(raw, self.limit)
+            self.parts, self.size, self.truncated = [], 0, True
+        self.parts.append(raw)
+        self.size += len(raw)
+        while self.size > self.limit and self.parts:
+            self.size -= len(self.parts.pop(0))
+            self.truncated = True
+
+    def text(self) -> str:
+        return b"".join(self.parts).decode("utf-8", "replace")
+
+
+def _utf8_tail(raw: bytes, limit: int) -> bytes:
+    """The last `limit` bytes of UTF-8 `raw`, starting on a character boundary."""
+    tail = raw[-limit:] if limit else b""
+    i = 0
+    while i < len(tail) and i < 4 and (tail[i] & 0xC0) == 0x80:
+        i += 1  # skip continuation bytes of a character cut in half
+    return tail[i:]
 
 
 class _ViewReader:
@@ -1260,6 +1463,12 @@ class _ViewReader:
         out = self._view[self._pos:end].tobytes()
         self._pos = end
         return out
+
+
+def _cancels_all(stop: BaseException) -> bool:
+    """Whether what stopped a batch cancels its running jobs: the caller
+    stopping it, a job's deadline, the budget, or an interrupt."""
+    return isinstance(stop, (_Closed, WaitTimeout, BudgetExceeded)) or not isinstance(stop, Exception)
 
 
 # Markers in _Many's queue: an item that did not run, and close() waking the reader.
@@ -1365,7 +1574,7 @@ class _Many:
                 job = client.run(cmd, **opts)
                 break
             except KeyLimitExceeded as e:
-                if e.limit != "concurrent_jobs":
+                if e.limit != "concurrent_jobs" or time.monotonic() + delay >= deadline:
                     raise
                 client._sleep(delay)  # a slot frees when one of ours ends
                 delay = min(delay * 2, 30.0)
@@ -1378,9 +1587,9 @@ class _Many:
                 delay = min(delay * 2, 30.0)
         with self.lock:
             self.live[job.id] = True
-            stopping = self.stop is not None
+            stopping = self.stop is not None and _cancels_all(self.stop)
         try:
-            if stopping:  # stopped while this one was being submitted
+            if stopping:  # stopped (deadline, budget, interrupt) while this one was being submitted
                 client._cancel_quietly(job.id)
                 return _SKIPPED
             r = client.follow(job.id, timeout=self.timeout, max_cost_usd=per_job_limit)
@@ -1410,8 +1619,11 @@ class _Many:
                     if self.stop is None:
                         self.stop = e
         finally:
+            # Only the deadline, the budget or an interrupt cancels the jobs still
+            # running; another item's error (a refused submit, a 404) only
+            # stops new submits, and the running ones finish.
             with self.lock:
-                ids = list(self.live) if self.stop is not None else []
+                ids = list(self.live) if self.stop is not None and _cancels_all(self.stop) else []
             for job_id in ids:
                 self.client._cancel_quietly(job_id)
             self.outcomes.put((i, value))
@@ -1531,15 +1743,9 @@ def _error_from(status: int, raw: bytes) -> PogoroError:
 def _retry_after(value: Optional[str]) -> Optional[float]:
     """Retry-After in seconds; None when absent, negative, not finite or not a number
     (an HTTP date is ignored too: the client's own backoff applies)."""
-    if value is None:
-        return None
-    try:
-        seconds = float(value)
-    except ValueError:
-        return None
-    if not math.isfinite(seconds) or seconds < 0:
-        return None
-    return seconds
+    if value is None or not re.fullmatch(r"[0-9]{1,12}(\.[0-9]{1,6})?", value.strip(), re.ASCII):
+        return None  # delay-seconds only: ASCII digits (not an HTTP date, "1_000" or other scripts' digits)
+    return float(value.strip())
 
 
 def _decode(status: int, raw: bytes) -> Any:
@@ -1646,19 +1852,44 @@ def new_idempotency_key() -> str:
     return uuid.uuid4().hex
 
 
+_RESERVED_KEY_RE = re.compile(r":(setup(:[0-9]+)?|cpu)\Z")
+
+
 def check_idempotency_key(key: str) -> str:
-    """`key` if it is 1 to 128 characters of A-Z a-z 0-9 _ . : -, else ValueError."""
+    """`key` if it is 1 to 128 characters of A-Z a-z 0-9 _ . : -, else
+    ValueError. Keys ending in `:setup`, `:setup:N` or `:cpu` are reserved for
+    the keys the SDK derives (a GPU job's setup job, the old CPU fallback), so
+    a caller's key can never collide with them."""
     if not isinstance(key, str) or not _KEY_RE.match(key):
         raise ValueError("idempotency_key must be 1 to 128 characters of A-Z a-z 0-9 _ . : -")
+    if _RESERVED_KEY_RE.search(key):
+        raise ValueError("idempotency_key may not end in :setup, :setup:N or :cpu (reserved for keys the SDK derives)")
     return key
 
 
-def setup_idempotency_key(key: str) -> str:
+def setup_idempotency_key(key: str, n: int = 1) -> str:
     """The key of the setup job of a GPU job sent with `key`: `<key>:setup`,
+    then `<key>:setup:2`, `:3`... for a setup job sent again after one failed;
     hashed down when that would pass 128 characters."""
-    if len(key) + 6 <= 128:
-        return key + ":setup"
-    return hashlib.sha256(key.encode()).hexdigest() + ":setup"
+    suffix = ":setup" if n <= 1 else f":setup:{n}"
+    if len(key) + len(suffix) <= 128:
+        return key + suffix
+    return hashlib.sha256(key.encode()).hexdigest() + suffix
+
+
+def _refused(e: BaseException) -> bool:
+    """Whether a submit was definitely refused: the coordinator answered with
+    a 4xx error envelope (so it stored nothing), other than a 429, which is
+    tried again later. Anything else (a lost or garbled answer, an interrupt)
+    may have stored the job."""
+    if not isinstance(e, PogoroError) or isinstance(e, KeyLimitExceeded):
+        return False
+    return 400 <= e.status < 500 and e.status != 429 and e.code not in (
+        "unknown", "invalid_response", "response_too_large", "connection")
+
+
+# A setup job sent again after this many failed ones is not tried further.
+MAX_SETUP_TRIES = 8
 
 
 class _SetupJob:
@@ -1668,17 +1899,30 @@ class _SetupJob:
         self.used = False  # a job that waits for it was sent
 
 
+def _gone(client: "Client", job_id: str) -> bool:
+    """Whether a setup job can no longer give its packages: failed, cancelled,
+    lost or unknown (404). One whose status cannot be read is not gone."""
+    try:
+        job = client.get(job_id)
+    except PogoroError as e:
+        return e.status == 404
+    return job.done and not job.succeeded
+
+
 class _Setups:
     """A client's GPU package setup jobs.
 
     One setup job per package set, shared by every job of the client that
     needs those packages while it runs (then its stored packages are used, or,
     when it failed, a new setup job is sent); a caller holds it from the
-    moment it looks it up. The choice made for each submit key is
-    kept (for a bounded number of keys), so the same key sends the same body.
+    moment it looks it up. The choice made for each submit key is kept (for a
+    bounded number of keys), so the same key sends the same body, but a key is
+    never left bound to a setup job that failed or was cancelled.
+
     A setup job is cancelled only when this client created it (not a keyed
-    replay of an earlier one), no job that waits for it was sent, and the
-    last submit that would have used it gave up."""
+    replay of an earlier one), no job that waits for it was sent, nobody else
+    holds it, and the last submit that would have used it was definitely
+    refused (a 4xx answer, so nothing was stored)."""
 
     MAX_KEYS = 4096
 
@@ -1688,31 +1932,62 @@ class _Setups:
         self.jobs: Dict[str, _SetupJob] = {}  # package set key -> its setup job
         self.ids: Dict[str, _SetupJob] = {}   # setup job id -> the same
         self.chosen: "OrderedDict[str, Tuple[str, str]]" = OrderedDict()  # submit key -> (package set, setup id)
+        # Submit keys whose GPU body was built without a setup job (the
+        # packages were stored): what a redelivery needs to rebuild the body
+        # that waited for one.
+        self.ready: "OrderedDict[str, Tuple[_gpu_setup.PackageSet, str]]" = OrderedDict()
+
+    def _remember(self, table: "OrderedDict[str, Any]", key: str, value: Any) -> None:
+        table[key] = value
+        table.move_to_end(key)
+        while len(table) > self.MAX_KEYS:
+            table.popitem(last=False)
 
     def setup_for(self, client: "Client", ps: "_gpu_setup.PackageSet", project: str, key: str) -> str:
         with self.lock:
             got = self.chosen.get(key) if key else None
-            if got is not None and got[0] == ps.key:
-                self.chosen.move_to_end(key)
-                s = self.ids.get(got[1])
-                if s is not None:
-                    s.waiting += 1
-                return got[1]
+            held: Optional[_SetupJob] = None
+            if got is not None and got[0] == ps.key and got[1]:
+                held = self.ids.get(got[1])
+                if held is not None:
+                    held.waiting += 1  # held from the moment it is looked up
             lock = self.locks.setdefault(ps.key, threading.Lock())
+        if got is not None and got[0] == ps.key:
+            if not got[1]:
+                return ""
+            if not _gone(client, got[1]):
+                with self.lock:
+                    self.chosen.move_to_end(key)
+                return got[1]
+            self._drop(got[1], held)  # failed or cancelled: never reused for this key
         with lock:
             setup = self._find(client, ps, project, key)
-        with self.lock:
-            if key:
-                self.chosen[key] = (ps.key, setup)
-                while len(self.chosen) > self.MAX_KEYS:
-                    self.chosen.popitem(last=False)
+        if key:
+            with self.lock:
+                self._remember(self.chosen, key, (ps.key, setup))
+                if not setup:
+                    self._remember(self.ready, key, (ps, project))
         return setup
+
+    def _drop(self, setup_id: str, held: Optional[_SetupJob]) -> None:
+        with self.lock:
+            if held is not None:
+                held.waiting = max(0, held.waiting - 1)
+            self.ids.pop(setup_id, None)
+            for k, v in list(self.jobs.items()):
+                if v.id == setup_id:
+                    del self.jobs[k]
+            for k, (_, sid) in list(self.chosen.items()):
+                if sid == setup_id:
+                    del self.chosen[k]
 
     def _find(self, client: "Client", ps: "_gpu_setup.PackageSet", project: str, key: str) -> str:
         if client._artifacts_ready(project, ps.artifacts):
             return ""
         with self.lock:
             s = self.jobs.get(ps.key)
+            if s is not None:
+                s.waiting += 1  # hold it before asking how it is, so nobody cancels it meanwhile
         if s is not None:
             try:
                 # Shared while it runs. Once it succeeded its packages are stored
@@ -1721,20 +1996,24 @@ class _Setups:
             except PogoroError:
                 usable = True  # cannot tell: keep waiting for it
             if usable:
-                with self.lock:
-                    s.waiting += 1
                 return s.id
+            self._drop(s.id, s)
+        for n in range(1, MAX_SETUP_TRIES + 1):
+            attempts: List[int] = []
+            job = client._submit(_gpu_setup.setup_job(ps, project),
+                                 key=setup_idempotency_key(key, n) if key else "", attempts=attempts)
+            # A replay on a retry of our own lost submit is still ours.
+            created = not job.replayed or 0 in attempts
+            if job.replayed and key and _gone(client, job.id):
+                continue  # this key's earlier setup job failed or was cancelled: send the next one
+            s = _SetupJob(job.id, created=created)
+            s.waiting = 1
             with self.lock:
-                self.jobs.pop(ps.key, None)
-                self.ids.pop(s.id, None)
-        job = client._submit(_gpu_setup.setup_job(ps, project),
-                             key=setup_idempotency_key(key) if key else "")
-        s = _SetupJob(job.id, created=not job.replayed)
-        s.waiting = 1
-        with self.lock:
-            self.jobs[ps.key] = s
-            self.ids[s.id] = s
-        return s.id
+                self.jobs[ps.key] = s
+                self.ids[s.id] = s
+            return s.id
+        raise PogoroError(0, "setup_failed", f"the package setup job failed {MAX_SETUP_TRIES} times for this "
+                          "idempotency key; submit with a new key")
 
     def release(self, client: "Client", setup_id: str, *, used: bool, give_up: bool) -> None:
         """A submit that would wait for `setup_id` was sent (used) or not."""
@@ -1745,14 +2024,37 @@ class _Setups:
                 return
             s.waiting = max(0, s.waiting - 1)
             s.used = s.used or used
-            if give_up and s.waiting == 0 and not s.used and s.created:
-                cancel = True
-                self.ids.pop(setup_id, None)
-                for k, v in list(self.jobs.items()):
-                    if v is s:
-                        del self.jobs[k]
+            cancel = give_up and s.waiting == 0 and not s.used and s.created
         if cancel:
+            self._drop(setup_id, None)
             client._cancel_quietly(setup_id)
+
+    def recover(self, client: "Client", key: str, body: Dict[str, Any]) -> Optional[Tuple[Any, Any, str]]:
+        """A GPU submit sent without a setup job (its packages were stored) was
+        answered `idempotency_key_reused`: an earlier submit with this key (in
+        another process, say) waited for a setup job. Find that setup job by
+        its keyed replay and send the body that waited for it. Returns (data,
+        headers, setup id), or None when no earlier setup job explains it."""
+        with self.lock:
+            got = self.ready.get(key)
+        if got is None:
+            return None
+        ps, project = got
+        for n in range(1, MAX_SETUP_TRIES + 1):
+            attempts: List[int] = []
+            job = client._submit(_gpu_setup.setup_job(ps, project), key=setup_idempotency_key(key, n),
+                                 attempts=attempts)
+            if not job.replayed or 0 in attempts:
+                # No earlier setup job had this key: the one just made is not needed.
+                client._cancel_quietly(job.id)
+                return None
+            waited = dict(body, after=list(body.get("after") or []) + [job.id])
+            try:
+                data, headers = client._exchange("POST", "/jobs", waited, idempotency_key=key)
+            except IdempotencyKeyReused:
+                continue  # the earlier body waited for a later setup job (`:setup:N`)
+            return data, headers, job.id
+        return None
 
 
 def fallback_idempotency_key(key: str) -> str:

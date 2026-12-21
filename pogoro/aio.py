@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .client import _NO_PICKLE, BudgetExceeded, Client, PogoroError, WaitTimeout, _q, _transient
+from .client import _NO_PICKLE, BudgetExceeded, Client, PogoroError, WaitTimeout, _q, _model, _seconds, _Tail, _transient
 from .models import Job, LogChunk, LogPage, Result
 
 
@@ -41,7 +41,18 @@ class AsyncClient:
                      max_output_bytes: int = 1 << 20, on_log: Optional[Callable[[str], Any]] = None,
                      **run_options: Any) -> Result:
         """`Client.invoke` without blocking the event loop. Cancelling the task cancels the job."""
-        job = await self.run(command, **run_options)
+        # The submit runs in a thread that a cancel cannot stop: shield it, and
+        # when the task is cancelled meanwhile, cancel the job it made.
+        submit = asyncio.ensure_future(self.run(command, **run_options))
+        try:
+            job = await asyncio.shield(submit)
+        except asyncio.CancelledError:
+            try:
+                made = await submit
+            except BaseException:  # noqa: BLE001 - the submit failed: no job to cancel
+                raise asyncio.CancelledError() from None
+            await asyncio.shield(asyncio.to_thread(self._c._cancel_quietly, made.id))
+            raise
         result = await self.follow(job.id, timeout=timeout, max_cost_usd=max_cost_usd,
                                    max_output_bytes=max_output_bytes, on_log=on_log)
         return await asyncio.to_thread(self._c._setup_output, job, result)
@@ -54,7 +65,7 @@ class AsyncClient:
         a passing status-read failure is waited out, and an error such as 401
         or 404 is raised without cancelling."""
         limit = None if max_cost_usd is None else int(round(max_cost_usd * 1_000_000))
-        chunks: List[str] = []
+        out = _Tail(max_output_bytes)
         seq = 0
 
         async def drain(_job: Any = None) -> None:
@@ -64,7 +75,7 @@ class AsyncClient:
                     seq = max(seq, c.seq)
                     if on_log is not None:
                         on_log(c.text)
-                    chunks.append(c.text)
+                    out.add(c.text)
             except PogoroError:
                 pass  # logs are best effort
 
@@ -84,10 +95,7 @@ class AsyncClient:
                 await asyncio.shield(asyncio.to_thread(self._c._cancel_quietly, job_id))
             raise
         await drain()
-        raw = "".join(chunks).encode("utf-8", "replace")
-        truncated = len(raw) > max_output_bytes
-        text = raw[-max_output_bytes:].decode("utf-8", "ignore") if truncated else raw.decode("utf-8")
-        return Result(job=done, output=text, truncated=truncated)
+        return Result(job=done, output=out.text(), truncated=out.truncated)
 
     async def run_many(self, commands: Any, **options: Any) -> List[Any]:
         """`Client.run_many` in a worker thread."""
@@ -141,11 +149,16 @@ class AsyncClient:
         """`Client.wait`, polling with asyncio.sleep. A passing status-read
         failure (connection, timeout, 429, 5xx) is tried again until `timeout`."""
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
+        deadline = loop.time() + _seconds(timeout, "timeout")
         status = "unknown"
         while True:
             try:
-                job = await self.get(job_id)
+                # A read, retries included, may not run past the deadline.
+                job = await asyncio.wait_for(self.get(job_id), max(0.05, deadline - loop.time()))
+            except asyncio.TimeoutError:
+                if loop.time() >= deadline:
+                    raise WaitTimeout(job_id, status) from None
+                continue
             except PogoroError as e:
                 if not _transient(e):
                     raise
@@ -273,7 +286,7 @@ class AsyncClient:
             if part is not None:
                 query["part"] = int(part)
             raw = await asyncio.to_thread(self._c._request, "GET", f"/jobs/{_q(job_id)}/logs", None, query)
-            page = LogPage.from_api(raw)
+            page = _model(LogPage.from_api, raw, "log page")
             if not page.chunks:
                 return
             for chunk in page.chunks:

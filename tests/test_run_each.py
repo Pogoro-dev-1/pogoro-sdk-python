@@ -54,16 +54,16 @@ class RunEach(Server):
 
     def test_completion_order(self):
         # "slow" polls longer: it ends last whatever its place.
-        real_get = Client.get
+        real_get = Client._get_by
 
-        def get(client, job_id):
-            job = real_get(client, job_id)
+        def get(client, job_id, deadline):
+            job = real_get(client, job_id, deadline)
             posts = Coordinator.state["posts"]
             if posts[int(job_id[1:]) - 1]["command"][2] == "slow" and job.done and \
                     Coordinator.state["polls"][job_id] < 6:
                 return Job(id=job.id, status="running", image="i")
             return job
-        with mock.patch.object(Client, "get", get):
+        with mock.patch.object(Client, "_get_by", get):
             rs = list(self.c.run_each(["slow", "fast1", "fast2"], parallel=3, progress=False))
         self.assertEqual(rs[-1].index, 0)
 

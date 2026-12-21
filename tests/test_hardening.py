@@ -4,6 +4,7 @@ client and relay delivery bounds."""
 
 import asyncio
 import copy
+import hashlib
 import importlib.util
 import inspect
 import io
@@ -403,7 +404,9 @@ class Storage(Servers):
             h.send_header("Content-Length", str(len(blob)))
             h.end_headers()
             h.wfile.write(blob)
-        Api.routes = {("GET", "/v1/artifacts/a1/get"): [(200, {"url": self.url + "/blob"}, None)],
+        Api.routes = {("GET", "/v1/artifacts/a1"): [(200, {"id": "a1", "size_bytes": len(blob),
+                                                            "digest": "sha256:" + hashlib.sha256(blob).hexdigest()}, None)],
+                      ("GET", "/v1/artifacts/a1/get"): [(200, {"url": self.url + "/blob"}, None)],
                       ("GET", "/blob"): [serve]}
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "out.bin")
