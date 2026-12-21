@@ -5,13 +5,17 @@ from __future__ import annotations
 import concurrent.futures
 import dataclasses
 import hashlib
+import http.client
 import ipaddress
 import json
+import math
 import os
 import pathlib
 import queue
 import random
 import re
+import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -19,6 +23,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import warnings
+from collections import OrderedDict
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import _env
@@ -34,7 +39,9 @@ from . import relay as _relay
 # PRODUCTION_COORDINATOR is the production Pogoro coordinator.
 PRODUCTION_COORDINATOR = "https://pogoro.net"
 
-USER_AGENT = "pogoro-python/0.5.0"
+from ._version import __version__ as _VERSION
+
+USER_AGENT = "pogoro-python/" + _VERSION
 
 
 class PogoroError(Exception):
@@ -109,6 +116,14 @@ _KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 DEFAULT_KEY_SCOPES = ("jobs:read", "jobs:write", "artifacts", "secrets")
 # A 429 with one of these codes is a limit, not load: waiting seconds does not clear it.
 NO_RETRY_CODES = frozenset({"key_limit_reached", "quota_exceeded"})
+# The longest API answer read (job lists and log pages are far smaller).
+MAX_RESPONSE_BYTES = 64 << 20
+# Presigned storage transfers: seconds a read or write may make no progress.
+TRANSFER_TIMEOUT = 60.0
+# socket.timeout is not a TimeoutError before Python 3.10.
+_TIMEOUTS = (TimeoutError, socket.timeout)
+_NETWORK_ERRORS = (urllib.error.URLError, ConnectionError, http.client.HTTPException, OSError) + _TIMEOUTS
+_NO_PICKLE = "a pogoro Client cannot be sent to a job; call pogoro.Client() inside the function"
 # Sizes for GPU code running on CPUs: Auto's size for a model on the CPU.
 FALLBACK_CPU, FALLBACK_RAM_MB = 4, 8192
 # The coordinator's size for a job that names none, and its smallest part.
@@ -162,6 +177,68 @@ def check_server_url(url: str, *, allow_insecure: bool = False) -> str:
     return str(url).strip().rstrip("/")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect: the 3xx reaches the caller as an HTTPError, and
+    nothing (least of all the API key) is sent to the address it names."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any,
+                         newurl: str) -> Optional[urllib.request.Request]:
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect())
+
+
+# Presigned storage URLs are signed for one address: a redirect is refused too.
+_STORAGE_OPENER = urllib.request.build_opener(_NoRedirect())
+# A PUT reports no progress while the store takes the body: at least this many
+# seconds per socket operation, more for a large body (at 1 MiB/s).
+PUT_TIMEOUT = 600.0
+
+
+def _storage_reason(e: BaseException) -> str:
+    """A network error's text without the URL (a presigned URL holds a signature)."""
+    reason = getattr(e, "reason", None)
+    if reason is not None:
+        return str(reason)
+    return str(e) if isinstance(e, (TimeoutError, socket.timeout, ConnectionError)) and str(e) else type(e).__name__
+
+
+def _redirect_refused(e: "urllib.error.HTTPError") -> "PogoroError":
+    location = (e.headers.get("Location") if e.headers is not None else None) or ""
+    target = urllib.parse.urlsplit(location).hostname or "another address"
+    e.close()
+    return PogoroError(e.code, "redirect_refused",
+                       f"the server answered with a redirect to {target}; Pogoro requests never follow "
+                       "redirects, so nothing was sent there")
+
+
+def _read_capped(resp: Any, limit: int) -> bytes:
+    raw: bytes = resp.read(limit + 1)
+    if len(raw) > limit:
+        raise PogoroError(0, "response_too_large", f"the answer is larger than {limit} bytes")
+    return raw
+
+
+def _tls_refused(e: BaseException) -> bool:
+    reason = getattr(e, "reason", e)
+    return isinstance(reason, ssl.SSLCertVerificationError) or \
+        (isinstance(reason, ssl.SSLError) and "CERTIFICATE_VERIFY_FAILED" in str(reason))
+
+
+def _q(part: Any) -> str:
+    """One URL path segment: an id from a caller or a server, quoted."""
+    return urllib.parse.quote(str(part), safe="")
+
+
+def _transient(e: "PogoroError") -> bool:
+    """Whether an API error is passing (a dropped connection, a timeout, 429 or
+    5xx), so a wait goes on through it instead of giving up."""
+    if e.code in NO_RETRY_CODES:
+        return False
+    return (e.status == 0 and e.code == "connection") or e.status == 429 or 500 <= e.status <= 599
+
+
 def resolve_login(base_url: Optional[str] = None, token: Optional[str] = None) -> Tuple[str, str]:
     """Find the server and token the way the CLI does, so a signed-in machine needs no setup.
 
@@ -193,24 +270,47 @@ class Client:
     honored). A job submit carries an idempotency key (the `Idempotency-Key`
     header), so it is retried on connection errors and 500/502/503/504 too: the
     coordinator answers a repeated key with the job it already made instead of
-    making a second one. A 429 for a key limit or quota is never retried."""
+    making a second one. A 429 for a key limit or quota is never retried.
+
+    API requests never follow redirects (a 3xx raises `redirect_refused`), so
+    the key goes only to `base_url`. A Client cannot be pickled: shipping one to
+    a job (in a closure or as an argument of a remote function) would hand your
+    API key to the host that runs it; make a Client inside the function."""
 
     def __repr__(self) -> str:
         # Never show the token.
         return f"Client({self.base_url!r})"
 
+    def __reduce__(self) -> Any:
+        raise TypeError(_NO_PICKLE)
+
+    def __copy__(self) -> "Client":
+        new = object.__new__(type(self))
+        new.__dict__.update(self.__dict__)
+        return new
+
+    def __deepcopy__(self, memo: Dict[int, Any]) -> "Client":
+        return self.__copy__()
+
     def __init__(self, base_url: Optional[str] = None, token: Optional[str] = None, *, timeout: float = 30.0,
                  max_retries: int = 3, retry_base: float = 0.5, retry_max: float = 10.0,
                  sleep: Callable[[float], Any] = time.sleep,
-                 allow_insecure: bool = False, gpu_enabled: Optional[bool] = None):
+                 allow_insecure: bool = False, gpu_enabled: Optional[bool] = None,
+                 transfer_timeout: float = TRANSFER_TIMEOUT):
         """`Client()` with no arguments finds the server and API key on its own; see `resolve_login`.
 
         `gpu_enabled=True` (or PGR_GPU_ENABLED=1) turns GPU mode on for every job
-        this client runs; see `run`."""
+        this client runs; see `run`. `timeout` is the seconds an API request may
+        wait for the server; `transfer_timeout` is the seconds an upload or
+        download to storage may go without progress (there is no cap on its
+        total time, so large files are not cut off); a PUT, which reports no
+        progress, gets at least PUT_TIMEOUT seconds, more for a large body."""
         server, tok = resolve_login(base_url, token)
         self.base_url = check_server_url(server, allow_insecure=allow_insecure)
         self._token = tok
+        self.allow_insecure = bool(allow_insecure)
         self.timeout = timeout
+        self.transfer_timeout = transfer_timeout
         self.max_retries = max_retries
         self.retry_base = retry_base
         self.retry_max = retry_max
@@ -218,6 +318,7 @@ class Client:
         if gpu_enabled is None:
             gpu_enabled = _env.getenv("GPU_ENABLED").lower() in ("1", "true", "yes", "on")
         self.gpu_enabled = bool(gpu_enabled)
+        self._setups = _Setups()
 
     # -- transport ---------------------------------------------------------
     def _request(self, method: str, path: str, body: Optional[Dict[str, Any]] = None,
@@ -234,7 +335,8 @@ class Client:
             url += "?" + urllib.parse.urlencode(query)
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(url, data=data, method=method)
-        req.add_header("Authorization", "Bearer " + self._token)
+        # Unredirected: never copied onto a request to another address.
+        req.add_unredirected_header("Authorization", "Bearer " + self._token)
         req.add_header("Accept", "application/json")
         req.add_header("User-Agent", USER_AGENT)
         if data is not None:
@@ -247,23 +349,31 @@ class Client:
         while True:
             retry_after = None
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout if timeout is None else timeout) as resp:
-                    raw = resp.read()
+                with _OPENER.open(req, timeout=self.timeout if timeout is None else timeout) as resp:
+                    raw = _read_capped(resp, MAX_RESPONSE_BYTES)
                     headers = resp.headers
-                return (json.loads(raw) if raw else None), headers
+                    status = resp.status
+                return _decode(status, raw), headers
             except urllib.error.HTTPError as e:
-                err = _error_from(e.code, e.read())
+                if 300 <= e.code < 400:
+                    raise _redirect_refused(e) from None
+                err = _error_from(e.code, e.read(1 << 20))
                 e.close()
                 retryable = e.code in statuses and (safe or e.code == 429) and err.code not in NO_RETRY_CODES
                 retry_after = _retry_after(e.headers.get("Retry-After"))
-            except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+            except _NETWORK_ERRORS as e:
+                if _tls_refused(e):
+                    # A certificate that does not verify is not passing: never retried or waited out.
+                    raise PogoroError(0, "tls", f"the server's TLS certificate did not verify: {e}") from None
                 if not safe:
-                    raise PogoroError(0, "connection", str(e)) from None
-                err, retryable = PogoroError(0, "connection", str(e)), True
+                    raise PogoroError(0, "connection", str(e) or type(e).__name__) from None
+                err, retryable = PogoroError(0, "connection", str(e) or type(e).__name__), True
             if not retryable or attempt >= self.max_retries:
                 raise err
             delay = min(self.retry_max, self.retry_base * (2 ** attempt))
-            self._sleep(max(delay, retry_after) if retry_after is not None else delay * random.uniform(0.5, 1.0))
+            # Retry-After is honoured up to retry_max: a server or proxy cannot stall the client longer.
+            wait = max(delay, retry_after) if retry_after is not None else delay * random.uniform(0.5, 1.0)
+            self._sleep(min(wait, self.retry_max))
             attempt += 1
 
     # -- jobs --------------------------------------------------------------
@@ -379,7 +489,7 @@ class Client:
                 if accelerator == "cpu" or _auto.REASON_CUDA_FALLBACK in plan.reasons:
                     _refuse_cpu(libs)
                 return self._submit(body, key=key, relay=transfer)
-            prepared = self._with_packages(body, plan.submit.get("packages"), libs, image)
+            prepared = self._with_packages(body, plan.submit.get("packages"), libs, image, key)
             if accelerator == "auto":
                 def cpu_body() -> Dict[str, Any]:
                     _refuse_cpu(libs)
@@ -408,7 +518,7 @@ class Client:
         def ready(acc: Optional[str]) -> Tuple[Dict[str, Any], str]:
             body = body_for(acc)
             if body.get("class") in GPU_CLASSES:
-                return self._with_packages(body, packages, libs, image)
+                return self._with_packages(body, packages, libs, image, key)
             return body, ""
 
         if accelerator == "auto":
@@ -466,12 +576,26 @@ class Client:
 
     def _submit(self, body: Dict[str, Any], setup_job: str = "", *, key: str = "", fallback: str = "",
                 relay: Optional["_relay.Transfer"] = None) -> Job:
-        if relay is not None:
-            try:
-                body = relay.attach(self, body)
-            except _relay.RelayError as e:
-                raise PogoroError(0, "relay", str(e)) from None
-        data, headers = self._exchange("POST", "/jobs", body, idempotency_key=key or new_idempotency_key())
+        """POST /v1/jobs. A job that waits for `setup_job` tells the client's
+        setup bookkeeping whether it was sent (the setup job is then needed) or
+        not (the setup job may be cancelled, see _Setups)."""
+        try:
+            if relay is not None:
+                try:
+                    body = relay.attach(self, body)
+                except _relay.RelayError as e:
+                    raise PogoroError(0, "relay", str(e)) from None
+            data, headers = self._exchange("POST", "/jobs", body, idempotency_key=key or new_idempotency_key())
+        except BaseException as e:
+            if setup_job:
+                # A key limit on jobs at once, or a passing failure, is tried again
+                # (run_many, or the caller with the same key), with the same setup job.
+                later = (isinstance(e, KeyLimitExceeded) and e.limit == "concurrent_jobs") or \
+                    (isinstance(e, PogoroError) and _transient(e))
+                self._setups.release(self, setup_job, used=False, give_up=not later)
+            raise
+        if setup_job:
+            self._setups.release(self, setup_job, used=True, give_up=False)
         job = Job.from_api(data)
         replayed = str((headers or {}).get(REPLAYED_HEADER) or "").strip().lower() == "true"
         if fallback or replayed or setup_job:
@@ -483,33 +607,52 @@ class Client:
     def _submit_or_fall_back(self, gpu: Tuple[Dict[str, Any], str], cpu_body: Callable[[], Dict[str, Any]],
                              key: str = "", relay: Optional["_relay.Transfer"] = None) -> Job:
         """Submit a GPU job (body, setup job id); if the coordinator refuses it
-        for a GPU reason (no GPU hosts, account not verified for GPUs), cancel
-        its setup job and submit the CPU fallback instead. A refused submit
-        started nothing, so this never runs a job twice. The CPU job is a
-        different body, so it gets its own idempotency key."""
+        for a GPU reason (no GPU hosts, account not verified for GPUs), submit
+        the CPU fallback instead, under the same idempotency key.
+
+        A refused submit stores nothing, so the key is still free for the CPU
+        body, and this never runs a job twice. When the GPU body is answered
+        `idempotency_key_reused`, an earlier submit with this key (one that fell
+        back) stored the CPU body: sending it again returns that job. When the
+        CPU body is refused as reused too, the key belongs to some other job,
+        and the GPU submit's error is raised. The setup job, if this call made
+        it and nothing else waits for it, is cancelled (see _Setups)."""
         key = key or new_idempotency_key()
         try:
             return self._submit(*gpu, key=key, relay=relay)
         except PogoroError as e:
-            if not _gpu_refused(e):
+            reused = isinstance(e, IdempotencyKeyReused)
+            if not (reused or _gpu_refused(e)):
                 raise
-            if gpu[1]:
-                self._cancel_quietly(gpu[1])
             try:
                 body = cpu_body()
             except PogoroError as r:
+                if reused:
+                    raise e from None
                 if r.code != "gpu_required":
                     raise
                 raise PogoroError(0, r.code, f"the GPU job was refused ({e.message}), and {r.message}",
                                   r.details) from None
-            return self._submit(body, key=fallback_idempotency_key(key), relay=relay,
-                                fallback=f"the GPU job was refused ({e.message})")
+            why = ("an earlier submit with this idempotency key ran on CPUs" if reused
+                   else f"the GPU job was refused ({e.message})")
+            try:
+                return self._submit(body, key=key, relay=relay, fallback=why)
+            except IdempotencyKeyReused:
+                raise e from None
 
     def _with_packages(self, body: Dict[str, Any], packages: Optional[Sequence[str]],
-                       libs: Sequence["_cuda_libs.Library"], image: Optional[str]) -> Tuple[Dict[str, Any], str]:
+                       libs: Sequence["_cuda_libs.Library"], image: Optional[str],
+                       key: str = "") -> Tuple[Dict[str, Any], str]:
         """A GPU job's body with its packages ready, and the id of the setup job
         that installs them ("" when they were installed before, or none are
-        needed). See pogoro.gpu_setup."""
+        needed). See pogoro.gpu_setup.
+
+        `key` is the GPU job's idempotency key. The setup job is sent with
+        `<key>:setup`, so a submit sent again (after a dropped answer, or a key
+        limit in run_many) gets the same setup job back, and the choice made
+        for a key is kept, so the same key always sends the same body. Jobs of
+        one client that need the same packages while their setup job runs
+        share it."""
         ps = _gpu_setup.package_set(body["image"], packages, libs, known_image=image is None, arch=body.get("arch"))
         if ps is None:
             return body, ""
@@ -517,25 +660,25 @@ class Client:
             raise ValueError("the cuda runtime has no Python, so it cannot take packages ("
                              + ", ".join(ps.packages) + "); use runtime='pytorch' or your own image")
         project = str(body.get("project_id") or self.default_project_id())
-        setup = ""
-        if not self._artifacts_ready(project, ps.artifacts):
-            setup = self._submit(_gpu_setup.setup_job(ps, project)).id
+        setup = self._setups.setup_for(self, ps, project, key)
         return _gpu_setup.add_packages(body, ps, project, setup or None), setup
 
     def _artifacts_ready(self, project_id: str, names: Sequence[str]) -> bool:
         """Whether every named artifact exists in the project and its file was
         written (a job's output is listed from the moment the job starts)."""
-        found = {}
-        for a in (self._request("GET", "/artifacts") or {}).get("artifacts") or []:
-            if a.get("version", "v1") == "v1" and str(a.get("project_id", project_id)) == str(project_id):
-                found[a.get("name")] = str(a.get("id"))
+        found: Dict[str, str] = {}
+        wanted = set(names)
+        for a in self.list_artifacts(project_id=project_id):
+            # Newest first: the first one of each name is the one a job would take.
+            if a.get("name") in wanted and a.get("version", "v1") == "v1" and a.get("name") not in found:
+                found[str(a.get("name"))] = str(a.get("id"))
         if not all(n in found for n in names):
             return False
         for n in names:
             try:
-                url = self._request("GET", f"/artifacts/{found[n]}/get")["url"]
+                url = self._request("GET", f"/artifacts/{_q(found[n])}/get")["url"]
                 req = urllib.request.Request(url, method="GET", headers={"Range": "bytes=0-0"})
-                self._raw(req)
+                self._raw(req, max_bytes=1 << 16)
             except PogoroError as e:
                 if e.status != 416:  # 416: an empty file, which exists
                     return False
@@ -620,6 +763,9 @@ class Client:
 
         The job is cancelled if the wait times out, is interrupted, or the cost passes
         `max_cost_usd` (checked at each poll, so it can go over by one poll's worth).
+        A status read that fails for a passing reason (connection, timeout, 429,
+        5xx) is tried again until the timeout and never cancels the job; an error
+        such as 401 or 404 is raised without cancelling it.
         `on_log(text)` is called with each log chunk as it arrives. Only the last
         `max_output_bytes` of output are kept. A failed job is returned, not raised;
         call `.raise_for_status()` to raise.
@@ -661,7 +807,15 @@ class Client:
             job = self.wait(job_id, timeout=timeout, max_cost_micros=limit, on_poll=lambda _j: drain())
         except BudgetExceeded:
             raise  # wait() already cancelled it
+        except WaitTimeout:
+            if cancel_on_exit:
+                self._cancel_quietly(job_id)
+            raise
+        except PogoroError:
+            # 401, 403, 404: this client cannot see the job; cancelling would fail the same way.
+            raise
         except BaseException:
+            # Interrupted (KeyboardInterrupt), or the caller's on_log raised: the caller gives up.
             if cancel_on_exit:
                 self._cancel_quietly(job_id)
             raise
@@ -691,7 +845,10 @@ class Client:
         `parallel` may be set higher than that limit. A failed job is a Result
         like any other; an error (a refused submit, a timeout) is raised after the
         others are cancelled, or, with `keep_going=True`, put in its place while
-        the rest run. `on_done(index, result)` is called as each one ends.
+        the rest run. A passing failure (a dropped connection, a timeout, 429,
+        5xx) is not an error: the submit is sent again with the same key and the
+        status read again, up to the job's `timeout`, and nothing is cancelled.
+        `on_done(index, result)` is called as each one ends.
         An item dict may carry its own `idempotency_key`; an item submitted
         again after a key limit keeps it.
 
@@ -744,10 +901,10 @@ class Client:
             pass
 
     def get(self, job_id: str) -> Job:
-        return Job.from_api(self._request("GET", f"/jobs/{job_id}"))
+        return Job.from_api(self._request("GET", f"/jobs/{_q(job_id)}"))
 
     def cancel(self, job_id: str) -> None:
-        self._request("POST", f"/jobs/{job_id}/cancel")
+        self._request("POST", f"/jobs/{_q(job_id)}/cancel")
 
     def list(self, *, limit: int = 50) -> List[Job]:
         """The newest `limit` jobs. The API has no cursor for /jobs."""
@@ -761,10 +918,27 @@ class Client:
 
         With `max_cost_micros`, a job whose cost passes it is cancelled and
         BudgetExceeded is raised. `on_poll(job)` is called after each read.
+
+        A status read that fails for a passing reason (a dropped connection, a
+        timeout, 429, 5xx) is tried again at the next poll until `timeout`, so
+        a network blip never ends the wait; WaitTimeout is raised then. Other
+        errors (401, 403, 404) are raised at once. wait never cancels the job,
+        except for the budget.
         """
         deadline = time.monotonic() + timeout
+        status = "unknown"
         while True:
-            job = self.get(job_id)
+            try:
+                job = self.get(job_id)
+            except PogoroError as e:
+                if not _transient(e):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise WaitTimeout(job_id, status) from e
+                self._sleep(min(poll, max(0.0, deadline - time.monotonic())))
+                poll = min(max_poll, poll * backoff)
+                continue
+            status = job.status
             if on_poll is not None:
                 on_poll(job)
             if job.done:
@@ -787,7 +961,7 @@ class Client:
             query["after_seq"] = after_seq
             if part is not None:
                 query["part"] = int(part)
-            page = LogPage.from_api(self._request("GET", f"/jobs/{job_id}/logs", query=query))
+            page = LogPage.from_api(self._request("GET", f"/jobs/{_q(job_id)}/logs", query=query))
             if not page.chunks:
                 return
             for chunk in page.chunks:
@@ -870,18 +1044,18 @@ class Client:
         return list((self._request("GET", "/schedules") or {}).get("schedules") or [])
 
     def get_schedule(self, schedule_id: str) -> Dict[str, Any]:
-        out: Dict[str, Any] = self._request("GET", f"/schedules/{urllib.parse.quote(schedule_id)}")
+        out: Dict[str, Any] = self._request("GET", f"/schedules/{_q(schedule_id)}")
         return out
 
     def update_schedule(self, schedule_id: str, *, name: Optional[str] = None, cron: Optional[str] = None,
                         job: Optional[Dict[str, Any]] = None, enabled: Optional[bool] = None) -> Dict[str, Any]:
         """Change only the fields given; the rest keep their value."""
         body = {k: v for k, v in (("name", name), ("cron", cron), ("job", job), ("enabled", enabled)) if v is not None}
-        out: Dict[str, Any] = self._request("PATCH", f"/schedules/{urllib.parse.quote(schedule_id)}", body)
+        out: Dict[str, Any] = self._request("PATCH", f"/schedules/{_q(schedule_id)}", body)
         return out
 
     def delete_schedule(self, schedule_id: str) -> None:
-        self._request("DELETE", f"/schedules/{urllib.parse.quote(schedule_id)}")
+        self._request("DELETE", f"/schedules/{_q(schedule_id)}")
 
     # -- projects, artifacts and secrets (used by pogoro.remote) --------
     def default_project_id(self) -> str:
@@ -929,7 +1103,7 @@ class Client:
         art = str(created["id"])
         if _uploads.multipart_wanted(created.get("multipart_above_bytes"), size):
             def sign(req: Dict[str, Any]) -> Dict[str, Any]:
-                return self._request("POST", f"/artifacts/{art}/multipart", req) or {}
+                return self._request("POST", f"/artifacts/{_q(art)}/multipart", req) or {}
             try:
                 _uploads.upload_parts(sign, self._put_part, body, size)
             except _uploads.UploadError as e:
@@ -937,11 +1111,12 @@ class Client:
         else:
             req = urllib.request.Request(created["put_url"], data=body, method="PUT")
             for k, v in (created.get("headers") or {}).items():
-                req.add_header(k, v)
+                if k.lower() != "authorization":
+                    req.add_header(k, v)
             if not req.has_header("Content-length"):
                 req.add_header("Content-Length", str(size))
             self._raw(req)
-        self._request("POST", f"/artifacts/{art}/complete", {"digest": "sha256:" + hexdigest, "size_bytes": size})
+        self._request("POST", f"/artifacts/{_q(art)}/complete", {"digest": "sha256:" + hexdigest, "size_bytes": size})
         return art
 
     def _put_part(self, url: str, headers: Mapping[str, str], part: bytes) -> str:
@@ -950,53 +1125,127 @@ class Client:
         try:
             req = urllib.request.Request(url, data=part, method="PUT")
             for k, v in headers.items():
-                req.add_header(k, v)
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                if k.lower() != "authorization":
+                    req.add_header(k, v)
+            if not req.has_header("Content-length"):
+                req.add_header("Content-Length", str(len(part)))
+            with self._storage_open(req) as resp:
                 resp.read(1 << 20)
                 etag = resp.headers.get("ETag") or ""
-        except urllib.error.HTTPError as e:
-            e.close()
-            raise _uploads.UploadError(f"PUT status {e.code}") from None
-        except (urllib.error.URLError, ValueError) as e:
-            reason = getattr(e, "reason", None)
-            raise _uploads.UploadError(f"PUT failed: {reason}" if isinstance(e, urllib.error.URLError)
-                                       else "the part URL is not valid") from None
-        except (ConnectionError, TimeoutError, OSError) as e:
+        except PogoroError as e:
+            raise _uploads.UploadError(f"PUT status {e.status}" if e.status else f"PUT failed: {e.message}") from None
+        except ValueError:
+            raise _uploads.UploadError("the part URL is not valid") from None
+        except _NETWORK_ERRORS as e:
             raise _uploads.UploadError(f"PUT failed: {type(e).__name__}") from None
         if not etag:
             raise _uploads.UploadError("PUT answered no ETag")
         return etag
 
-    def find_artifact(self, project_id: str, name: str, *, version: str = "v1") -> Optional[str]:
-        """The id of name@version in `project_id`, or None."""
-        for a in (self._request("GET", "/artifacts") or {}).get("artifacts") or []:
-            if a.get("name") == name and a.get("version", "v1") == version and \
-                    str(a.get("project_id", project_id)) == str(project_id):
-                return str(a["id"])
+    def list_artifacts(self, *, project_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Your artifacts (id, name, version, digest, size_bytes, ...), newest
+        first; with `project_id`, that project's only. The API returns the
+        whole list at once (it has no paging for artifacts)."""
+        arts = (self._request("GET", "/artifacts") or {}).get("artifacts") or []
+        return [dict(a) for a in arts if isinstance(a, dict) and
+                (project_id is None or str(a.get("project_id", project_id)) == str(project_id))]
+
+    def _artifact(self, project_id: str, name: str, version: str = "v1") -> Optional[Dict[str, Any]]:
+        """The newest name@version in `project_id`, as listed, or None."""
+        for a in self.list_artifacts(project_id=project_id):
+            if a.get("name") == name and a.get("version", "v1") == version:
+                return a
         return None
 
-    def download_artifact(self, artifact_id: str) -> bytes:
-        """The bytes of an artifact, fetched through its presigned GET URL."""
-        url = self._request("GET", f"/artifacts/{artifact_id}/get")["url"]
-        return self._raw(urllib.request.Request(url, method="GET"))
+    def find_artifact(self, project_id: str, name: str, *, version: str = "v1") -> Optional[str]:
+        """The id of the newest name@version in `project_id`, or None."""
+        a = self._artifact(project_id, name, version)
+        return None if a is None else str(a["id"])
+
+    def _artifact_url(self, artifact_id: str) -> str:
+        url = (self._request("GET", f"/artifacts/{_q(artifact_id)}/get") or {}).get("url")
+        if not isinstance(url, str) or not url:
+            raise PogoroError(0, "invalid_response", "the server gave no download URL for the artifact")
+        return url
+
+    def download_artifact(self, artifact_id: str, *, max_bytes: Optional[int] = None) -> bytes:
+        """The bytes of an artifact, fetched through its presigned GET URL.
+        With `max_bytes`, a larger artifact raises PogoroError
+        `response_too_large` instead of being read whole into memory; use
+        `download_file` for large files."""
+        return self._raw(urllib.request.Request(self._artifact_url(artifact_id), method="GET"), max_bytes=max_bytes)
+
+    def download_file(self, artifact_id: str, path: Union[str, "os.PathLike[str]"]) -> int:
+        """Stream an artifact to the file `path` (written next to it first and
+        moved into place when complete) and return its size in bytes. Only one
+        block is held in memory, and a download is cut off only when it makes
+        no progress for `transfer_timeout` seconds."""
+        req = urllib.request.Request(self._artifact_url(artifact_id), method="GET")
+        target = pathlib.Path(path)
+        tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.part")
+        size = 0
+        try:
+            with self._storage_open(req) as resp, open(tmp, "wb") as f:
+                try:
+                    for block in iter(lambda: resp.read(1 << 20), b""):
+                        f.write(block)
+                        size += len(block)
+                except _NETWORK_ERRORS as e:
+                    raise PogoroError(0, "connection", _storage_reason(e)) from None
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return size
 
     def put_secret(self, project_id: str, name: str, value: str) -> None:
-        self._request("PUT", f"/projects/{project_id}/secrets/{urllib.parse.quote(name)}", {"value": value})
+        self._request("PUT", f"/projects/{_q(project_id)}/secrets/{_q(name)}", {"value": value})
 
     def delete_secret(self, project_id: str, name: str) -> None:
-        self._request("DELETE", f"/projects/{project_id}/secrets/{urllib.parse.quote(name)}")
+        self._request("DELETE", f"/projects/{_q(project_id)}/secrets/{_q(name)}")
 
-    def _raw(self, req: urllib.request.Request) -> bytes:
-        # Presigned URLs carry their own authorization: never send the API token there.
+    def _storage_open(self, req: urllib.request.Request) -> Any:
+        """Open a presigned storage URL. The URL carries its own signature, so
+        the API key is never sent (this opener has no way to add it); it must
+        be https unless the client allows insecure servers or it is a loopback
+        address, and a redirect is refused (`redirect_refused`).
+        `transfer_timeout` limits the connect and each read and write, never
+        the whole transfer."""
+        u = urllib.parse.urlsplit(req.full_url)
+        if u.scheme != "https" and not (u.scheme == "http" and (self.allow_insecure or _is_loopback(u.hostname or ""))):
+            raise PogoroError(0, "insecure_storage_url",
+                              f"the storage URL is not https (host {u.hostname or '?'}); refusing to send data there")
+        if req.get_header("Authorization") is not None:
+            raise PogoroError(0, "invalid_request", "a storage request never carries an Authorization header")
+        timeout = self.transfer_timeout
+        if req.get_method() == "PUT":
+            size = int(req.get_header("Content-length") or 0)
+            timeout = max(timeout, PUT_TIMEOUT, size / float(1 << 20))
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw: bytes = resp.read()
-                return raw
+            return _STORAGE_OPENER.open(req, timeout=timeout)
         except urllib.error.HTTPError as e:
-            body = e.read(); e.close()
+            if 300 <= e.code < 400:
+                raise _redirect_refused(e) from None
+            body = e.read(1 << 12)
+            e.close()
             raise PogoroError(e.code, "storage", body[:200].decode("utf-8", "replace")) from None
-        except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
-            raise PogoroError(0, "connection", str(e)) from None
+        except _NETWORK_ERRORS as e:
+            raise PogoroError(0, "connection", _storage_reason(e)) from None
+
+    def _raw(self, req: urllib.request.Request, *, max_bytes: Optional[int] = None) -> bytes:
+        # Presigned URLs carry their own authorization: never send the API token there.
+        with self._storage_open(req) as resp:
+            try:
+                if max_bytes is None:
+                    raw: bytes = resp.read()
+                else:
+                    raw = _read_capped(resp, max_bytes)
+            except _NETWORK_ERRORS as e:
+                raise PogoroError(0, "connection", _storage_reason(e)) from None
+            return raw
 
 
 class _ViewReader:
@@ -1107,6 +1356,7 @@ class _Many:
         if opts.get("idempotency_key") is None:
             opts["idempotency_key"] = new_idempotency_key()
         delay = 1.0
+        deadline = time.monotonic() + self.timeout
         while True:
             with self.lock:
                 if self.stop is not None:
@@ -1118,6 +1368,13 @@ class _Many:
                 if e.limit != "concurrent_jobs":
                     raise
                 client._sleep(delay)  # a slot frees when one of ours ends
+                delay = min(delay * 2, 30.0)
+            except PogoroError as e:
+                # A passing failure (connection, 5xx) of this item's submit: the
+                # same key makes sending it again safe, and the rest go on.
+                if not _transient(e) or time.monotonic() + delay >= deadline:
+                    raise
+                client._sleep(delay)
                 delay = min(delay * 2, 30.0)
         with self.lock:
             self.live[job.id] = True
@@ -1272,10 +1529,29 @@ def _error_from(status: int, raw: bytes) -> PogoroError:
 
 
 def _retry_after(value: Optional[str]) -> Optional[float]:
+    """Retry-After in seconds; None when absent, negative, not finite or not a number
+    (an HTTP date is ignored too: the client's own backoff applies)."""
+    if value is None:
+        return None
     try:
-        return max(0.0, float(value)) if value is not None else None
+        seconds = float(value)
     except ValueError:
         return None
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return seconds
+
+
+def _decode(status: int, raw: bytes) -> Any:
+    """A successful answer's JSON; PogoroError when it is not JSON (a captive
+    portal or a proxy's page, say)."""
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise PogoroError(status, "invalid_response",
+                          "the server's answer is not JSON: " + raw[:120].decode("utf-8", "replace")) from None
 
 
 def _gpu_possible(info: Dict[str, Any], packages: Optional[Sequence[str]], runtime: Optional[str],
@@ -1377,9 +1653,112 @@ def check_idempotency_key(key: str) -> str:
     return key
 
 
+def setup_idempotency_key(key: str) -> str:
+    """The key of the setup job of a GPU job sent with `key`: `<key>:setup`,
+    hashed down when that would pass 128 characters."""
+    if len(key) + 6 <= 128:
+        return key + ":setup"
+    return hashlib.sha256(key.encode()).hexdigest() + ":setup"
+
+
+class _SetupJob:
+    def __init__(self, job_id: str, created: bool):
+        self.id, self.created = job_id, created
+        self.waiting = 0   # submits that will wait for it, not sent yet
+        self.used = False  # a job that waits for it was sent
+
+
+class _Setups:
+    """A client's GPU package setup jobs.
+
+    One setup job per package set, shared by every job of the client that
+    needs those packages while it runs (then its stored packages are used, or,
+    when it failed, a new setup job is sent); a caller holds it from the
+    moment it looks it up. The choice made for each submit key is
+    kept (for a bounded number of keys), so the same key sends the same body.
+    A setup job is cancelled only when this client created it (not a keyed
+    replay of an earlier one), no job that waits for it was sent, and the
+    last submit that would have used it gave up."""
+
+    MAX_KEYS = 4096
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.locks: Dict[str, threading.Lock] = {}
+        self.jobs: Dict[str, _SetupJob] = {}  # package set key -> its setup job
+        self.ids: Dict[str, _SetupJob] = {}   # setup job id -> the same
+        self.chosen: "OrderedDict[str, Tuple[str, str]]" = OrderedDict()  # submit key -> (package set, setup id)
+
+    def setup_for(self, client: "Client", ps: "_gpu_setup.PackageSet", project: str, key: str) -> str:
+        with self.lock:
+            got = self.chosen.get(key) if key else None
+            if got is not None and got[0] == ps.key:
+                self.chosen.move_to_end(key)
+                s = self.ids.get(got[1])
+                if s is not None:
+                    s.waiting += 1
+                return got[1]
+            lock = self.locks.setdefault(ps.key, threading.Lock())
+        with lock:
+            setup = self._find(client, ps, project, key)
+        with self.lock:
+            if key:
+                self.chosen[key] = (ps.key, setup)
+                while len(self.chosen) > self.MAX_KEYS:
+                    self.chosen.popitem(last=False)
+        return setup
+
+    def _find(self, client: "Client", ps: "_gpu_setup.PackageSet", project: str, key: str) -> str:
+        if client._artifacts_ready(project, ps.artifacts):
+            return ""
+        with self.lock:
+            s = self.jobs.get(ps.key)
+        if s is not None:
+            try:
+                # Shared while it runs. Once it succeeded its packages are stored
+                # (_artifacts_ready above); one that ended without them is replaced.
+                usable = not client.get(s.id).done
+            except PogoroError:
+                usable = True  # cannot tell: keep waiting for it
+            if usable:
+                with self.lock:
+                    s.waiting += 1
+                return s.id
+            with self.lock:
+                self.jobs.pop(ps.key, None)
+                self.ids.pop(s.id, None)
+        job = client._submit(_gpu_setup.setup_job(ps, project),
+                             key=setup_idempotency_key(key) if key else "")
+        s = _SetupJob(job.id, created=not job.replayed)
+        s.waiting = 1
+        with self.lock:
+            self.jobs[ps.key] = s
+            self.ids[s.id] = s
+        return s.id
+
+    def release(self, client: "Client", setup_id: str, *, used: bool, give_up: bool) -> None:
+        """A submit that would wait for `setup_id` was sent (used) or not."""
+        cancel = False
+        with self.lock:
+            s = self.ids.get(setup_id)
+            if s is None:
+                return
+            s.waiting = max(0, s.waiting - 1)
+            s.used = s.used or used
+            if give_up and s.waiting == 0 and not s.used and s.created:
+                cancel = True
+                self.ids.pop(setup_id, None)
+                for k, v in list(self.jobs.items()):
+                    if v is s:
+                        del self.jobs[k]
+        if cancel:
+            client._cancel_quietly(setup_id)
+
+
 def fallback_idempotency_key(key: str) -> str:
-    """The key of the CPU job sent after a GPU submit with `key` was refused:
-    another key, and the same one each time for the same `key`."""
+    """No longer used by the SDK: the CPU fallback is sent under the GPU
+    submit's own key (a refused submit stores nothing). Kept for callers of
+    0.5.0."""
     if len(key) + 4 <= 128:
         return key + ":cpu"
     return hashlib.sha256(key.encode()).hexdigest() + ":cpu"

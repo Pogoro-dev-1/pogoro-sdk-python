@@ -75,6 +75,7 @@ class Base(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.srv.shutdown()
+        cls.srv.server_close()
 
     def setUp(self):
         Fake.script = []
@@ -157,14 +158,35 @@ class IdempotentSubmitTest(Base):
             self.client.run("echo a")
         self.assertEqual(len(self.submits()), 1)
 
-    def test_cpu_fallback_after_refused_gpu_submit_uses_another_key(self):
+    def test_cpu_fallback_after_refused_gpu_submit_uses_the_same_key(self):
+        # A refused submit stores nothing, so the CPU body goes under the same key.
         Fake.script = [err(422, "invalid", "no gpu hosts")]
         job = self.client.run("python train.py", gpu_enabled=True, idempotency_key="order-7")
         subs = self.submits()
-        self.assertEqual([s["key"] for s in subs], ["order-7", "order-7:cpu"])
+        self.assertEqual([s["key"] for s in subs], ["order-7", "order-7"])
         self.assertIn("class", subs[0]["body"])
         self.assertNotIn("class", subs[1]["body"])
         self.assertTrue(job.fallback)
+
+    def test_gpu_body_answered_reused_replays_the_earlier_cpu_job(self):
+        # A retry of a call that fell back earlier: the key holds the CPU body.
+        Fake.script = [err(422, "idempotency_key_reused", "other body"),
+                       (200, JOB, {"Idempotent-Replayed": "true"})]
+        job = self.client.run("python train.py", gpu_enabled=True, idempotency_key="order-8")
+        subs = self.submits()
+        self.assertEqual([s["key"] for s in subs], ["order-8", "order-8"])
+        self.assertIn("class", subs[0]["body"])
+        self.assertNotIn("class", subs[1]["body"])
+        self.assertTrue(job.replayed)
+        self.assertTrue(job.fallback)
+
+    def test_both_bodies_reused_raise_the_first_error(self):
+        Fake.script = [err(422, "idempotency_key_reused", "the gpu one"),
+                       err(422, "idempotency_key_reused", "the cpu one")]
+        with self.assertRaises(IdempotencyKeyReused) as cm:
+            self.client.run("python train.py", gpu_enabled=True, idempotency_key="order-9")
+        self.assertEqual(cm.exception.message, "the gpu one")
+        self.assertEqual(len(self.submits()), 2)
 
     def test_fallback_key_stays_within_limits(self):
         self.assertEqual(fallback_idempotency_key("a"), "a:cpu")

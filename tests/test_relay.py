@@ -320,6 +320,12 @@ class FakeConn:
 
 class Framing(unittest.TestCase):
     def setUp(self):
+        # One loop per test, made current before FakeConn makes its Queue
+        # (Python 3.9 binds a Queue to the current loop when it is made).
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        self.addCleanup(self.loop.close)
+        self.addCleanup(asyncio.set_event_loop, None)
         self.files = [os.urandom(3 * relay.CHUNK_SIZE + 5), b"", os.urandom(1000)]
         self.manifest = [relay.File(f"f{i}", len(d), hashlib.sha256(d).digest()) for i, d in enumerate(self.files)]
 
@@ -327,7 +333,7 @@ class Framing(unittest.TestCase):
         return io.BytesIO(self.files[i])
 
     def run_send(self, conn, window=relay.DEFAULT_WINDOW):
-        asyncio.run(relay.send_files(conn, self.manifest, self.opener, window=window))
+        self.loop.run_until_complete(relay.send_files(conn, self.manifest, self.opener, window=window))
 
     def test_chunks_offsets_and_window(self):
         conn = FakeConn([len(d) for d in self.files])

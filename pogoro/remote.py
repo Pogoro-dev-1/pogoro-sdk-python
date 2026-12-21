@@ -3,7 +3,7 @@
     from pogoro import Client
     from pogoro.remote import configure, remote
 
-    configure(Client("https://pogoro.example", "pgr_..."))
+    configure(Client())  # PGR_API_KEY, or the login saved by `pgr login`
 
     @remote(cpu=2)
     def square(x):
@@ -32,8 +32,16 @@ your interpreter, and the result comes back as an output artifact.
 * The job's Python minor version must match yours, or the call fails fast with
   `python_version_mismatch`.
 
+* Each call leaves two artifacts in the project (its payload and its result);
+  the API has no artifact delete yet, and every call reads the project's
+  artifact list once to find its result, so a project used for very many
+  calls gets slower to search. Use a separate project for bulk calls.
+
 WARNING: your code and arguments run on third-party hosts. Never pass secrets
-as arguments; use project secrets.
+as arguments; use project secrets. A pogoro Client cannot be pickled, so it
+never travels to a job inside a closure or an argument: make one with
+`pogoro.Client()` inside the function if the job needs one (with a key from a
+project secret).
 """
 
 from __future__ import annotations
@@ -53,7 +61,8 @@ import textwrap
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from .models import Job
-from .client import Client, PogoroError, _fallback_size, _gpu_possible, _gpu_refused, _refuse_cpu, gpu_mode
+from .client import (Client, IdempotencyKeyReused, PogoroError, WaitTimeout, _fallback_size, _gpu_possible,
+                     _gpu_refused, _refuse_cpu, gpu_mode, new_idempotency_key)
 from . import cuda_libs as _cuda_libs
 from .runtimes import GPU_CLASSES, RUNTIMES, build_job
 from . import packages as _packages
@@ -74,6 +83,8 @@ PAYLOAD_VERSION = 1
 INPUT_PATH = "/work/in/payload.json"
 OUTPUT_PATH = "/work/out/result.json"
 RESULT_MODES = ("json", "pickle")
+# The largest result read back (the host writes it, so it is capped).
+MAX_RESULT_BYTES = 1 << 30
 SERIALIZERS = ("auto", "source", "cloudpickle")
 
 # The bootstrap always exits 0 after writing a result so the output is uploaded;
@@ -339,6 +350,9 @@ class _Call:
         self.out_name = f"pgr-remote-{self.tag}-result"
         self.job_id = ""
         self.setup_job = ""
+        # One key for the call's job: the GPU job, its setup job (`:setup`) and
+        # a CPU fallback all derive from it, so a retried submit is never a second job.
+        self.submit_key = new_idempotency_key()
 
     def _packages(self, fn: Callable[..., Any], packages: Any, image: Optional[str], runtime: Optional[str], gpu: Any,
                   opts: Dict[str, Any]) -> List[str]:
@@ -390,10 +404,11 @@ class _Call:
         if body.get("class") in GPU_CLASSES:
             full = dict(body, image=self.image, command=self.command)
             ready, self.setup_job = self.client._with_packages(full, self.gpu_packages, self.libs,
-                                                                self.image if self.own_image else None)
+                                                                self.image if self.own_image else None,
+                                                                self.submit_key)
             if self.setup_job or ready is not full:
-                return self.client._submit(ready, self.setup_job).id
-        return self.client.run(self.image, self.command, **body).id
+                return self.client._submit(ready, self.setup_job, key=self.submit_key).id
+        return self.client.run(self.image, self.command, idempotency_key=self.submit_key, **body).id
 
     def start(self) -> str:
         self.client.upload_artifact(self.project_id, self.in_name, self.payload)
@@ -407,12 +422,13 @@ class _Call:
         try:
             self.job_id = self._submit(body)
         except PogoroError as e:
-            if self._cpu_build is None or not _gpu_refused(e):
+            reused = isinstance(e, IdempotencyKeyReused)
+            if self._cpu_build is None or not (reused or _gpu_refused(e)):
                 raise
-            if self.setup_job:
-                self.client._cancel_quietly(self.setup_job)
-                self.setup_job = ""
-            # The GPU submit was refused, so nothing ran: run the call on CPUs instead.
+            # The setup job, if this call made it, was cancelled by the client.
+            self.setup_job = ""
+            # The GPU submit was refused, so nothing ran: run the call on CPUs
+            # instead, under the same key (a refused submit stores nothing).
             self.image, self.command, self.job_options = self._cpu_build()
             self.fallback = f"the GPU job was refused ({e.message})"
             body = dict(self.job_options)
@@ -421,19 +437,33 @@ class _Call:
                         outputs=[{"path": OUTPUT_PATH, "artifact": self.out_name}])
             if self.key:
                 body["secrets"] = list(body.get("secrets") or []) + [self.key_env]
-            self.job_id = self.client.run(self.image, self.command, **body).id
+            try:
+                self.job_id = self.client.run(self.image, self.command, idempotency_key=self.submit_key, **body).id
+            except IdempotencyKeyReused:
+                raise e from None
         return self.job_id
 
     def finish(self, job: Job) -> Any:
-        art = self.client.find_artifact(self.project_id, self.out_name)
+        found = self.client._artifact(self.project_id, self.out_name)
+        art = None if found is None else str(found["id"])
         if art is None:
             if job.status != "succeeded":
                 raise RemoteError("job_failed", f"job {job.id} ended {job.status}"
                                   + (f": {job.failure_reason}" if job.failure_reason else ""),
                                   {"job_id": job.id, "status": job.status})
             raise RemoteError("result_missing", f"job {job.id} wrote no result", {"job_id": job.id})
-        return decode_result(self.client.download_artifact(art), result=self.result, key=self.key,
-                             trust_hosts=self.trust_hosts)
+        assert found is not None
+        if int(found.get("size_bytes") or 0) > MAX_RESULT_BYTES:
+            raise RemoteError("result_too_large", f"job {job.id} wrote a result larger than {MAX_RESULT_BYTES} bytes",
+                              {"job_id": job.id, "size_bytes": found.get("size_bytes")})
+        try:
+            raw = self.client.download_artifact(art, max_bytes=MAX_RESULT_BYTES)
+        except PogoroError as e:
+            if e.code != "response_too_large":
+                raise
+            raise RemoteError("result_too_large", f"job {job.id} wrote a result larger than {MAX_RESULT_BYTES} bytes",
+                              {"job_id": job.id}) from None
+        return decode_result(raw, result=self.result, key=self.key, trust_hosts=self.trust_hosts)
 
     def abort(self) -> None:
         """Cancel the job after a timeout or interrupt so it stops running and billing."""
@@ -522,8 +552,11 @@ def _run_with(fn: Callable[..., Any], args: Tuple[Any, ...], kwargs: Dict[str, A
     try:
         try:
             job = client.wait(call.start(), timeout=call.timeout)
-        except BaseException:
-            call.abort()
+        except BaseException as e:
+            # Cancel on the deadline, an interrupt or an unexpected failure; a
+            # 401/403/404 means this client cannot reach the job at all.
+            if isinstance(e, WaitTimeout) or not isinstance(e, PogoroError):
+                call.abort()
             raise
         return call.finish(job)
     finally:

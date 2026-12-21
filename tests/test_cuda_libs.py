@@ -15,11 +15,23 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from pogoro import Client, PogoroError, auto, cuda_libs, gpu_setup
+from pogoro.client import _Setups, setup_idempotency_key as gpu_setup_key
 from pogoro.runtimes import ACCEL_DIR, RUNTIMES, build_job
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SHARED = pathlib.Path(__file__).resolve().parent / "shared"
 PYTORCH = RUNTIMES["pytorch"].image
+
+
+def _bsdtar():
+    try:
+        out = subprocess.run(["tar", "--version"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "bsdtar" in out
+
+
+BSDTAR = _bsdtar()
 
 
 def has(*mods):
@@ -158,6 +170,7 @@ class Packages(unittest.TestCase):
         self.assertTrue(body["command"][2].startswith(gpu_setup.UNPACK_PREFIX))
         self.assertTrue(body["command"][2].endswith("exec 'python' 'it'\"'\"'s.py'"))
 
+    @unittest.skipIf(BSDTAR, "bsdtar (macOS) accepts an empty archive; jobs run GNU tar on Linux")
     def test_setup_and_prefix_in_a_real_shell(self):
         """Install a local wheel the way the setup job does, then unpack it the
         way the GPU job does and import it."""
@@ -230,9 +243,11 @@ class Fake(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def _send(self, code, obj):
+    def _send(self, code, obj, headers=None):
         raw = json.dumps(obj).encode()
         self.send_response(code)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -290,11 +305,18 @@ class Fake(BaseHTTPRequestHandler):
             return self._send(202, {})
         with self.lock:
             st.setdefault("posts", []).append(body)
+            key = self.headers.get("Idempotency-Key")
+            st.setdefault("keys", []).append(key)
             refuse = st.get("refuse")
             got = refuse(body) if refuse else None
             if got:
                 return self._send(got[0], {"error": got[1]})
+            made = st.setdefault("made", {})
+            if key in made:  # a keyed replay: the job made before
+                return self._send(200, {"id": made[key], "status": "queued", "image": body.get("image", "")},
+                                  {"Idempotent-Replayed": "true"})
             jid = f"j{len(st['posts'])}"
+            made[key] = jid
         self._send(201, {"id": jid, "status": "queued", "image": body.get("image", "")})
 
 
@@ -316,6 +338,7 @@ class Run(unittest.TestCase):
 
     def setUp(self):
         Fake.state.clear()
+        self.c._setups = _Setups()  # each test starts with no setup job in flight
 
     def posts(self):
         return Fake.state.get("posts", [])
@@ -376,6 +399,55 @@ class Run(unittest.TestCase):
         Fake.state["artifacts"][setup["outputs"][0]["artifact"]] = 404
         self.c.run("python v.py", gpu=True, packages=["onnxruntime"], sources={"v.py": "import cupy\n"})
         self.assertEqual(len(self.posts()), 2)
+
+    def test_setup_job_key_follows_the_job_key(self):
+        job = self.c.run("python a.py", gpu=True, packages=["cupy"], idempotency_key="order-1")
+        self.assertEqual(Fake.state["keys"], ["order-1:setup", "order-1"])
+        self.assertEqual(job.setup_job, "j1")
+        self.assertEqual(gpu_setup_key("k" * 128), gpu_setup_key("k" * 128))
+        self.assertLessEqual(len(gpu_setup_key("k" * 128)), 128)
+        self.assertTrue(gpu_setup_key("k" * 128).endswith(":setup"))
+
+    def test_jobs_share_one_running_setup_job(self):
+        Fake.state["status"] = {"j1": "running"}
+        a = self.c.run("python a.py", gpu=True, packages=["cupy"])
+        b = self.c.run("python b.py", gpu=True, packages=["cupy"])
+        posts = self.posts()
+        self.assertEqual([p.get("class") for p in posts], [None, "gpu.s", "gpu.s"])
+        self.assertEqual((a.setup_job, b.setup_job), ("j1", "j1"))
+        self.assertEqual(posts[2]["after"], ["j1"])
+
+    def test_a_failed_setup_job_is_not_shared(self):
+        Fake.state["status"] = {"j1": "running"}
+        self.c.run("python a.py", gpu=True, packages=["cupy"])
+        Fake.state["status"] = {"j1": "failed"}
+        b = self.c.run("python b.py", gpu=True, packages=["cupy"])
+        self.assertEqual([p.get("class") for p in self.posts()], [None, "gpu.s", None, "gpu.s"])
+        self.assertEqual(b.setup_job, "j3")
+
+    def test_retry_after_a_key_limit_sends_the_same_body(self):
+        tries = []
+
+        def limit_once(b):
+            if b.get("class") and not tries:
+                tries.append(1)
+                return 429, {"code": "key_limit_reached", "message": "busy", "limit": "concurrent_jobs"}
+            return None
+        Fake.state.update(refuse=limit_once, status={"j1": "running"})
+        (r,) = self.c.run_many([{"command": "python a.py", "idempotency_key": "item-1"}], gpu=True,
+                               packages=["cupy"], timeout=5)
+        setup, gpu1, gpu2 = self.posts()
+        self.assertEqual(gpu1, gpu2)
+        self.assertEqual(Fake.state["keys"], ["item-1:setup", "item-1", "item-1"])
+        self.assertNotIn("cancelled", Fake.state)
+
+    def test_a_replayed_setup_job_is_never_cancelled(self):
+        # The setup job came back from an earlier submit with the same key: not this call's to cancel.
+        Fake.state.update(gpu=True, made={"order-2:setup": "j-old"}, refuse=REFUSE_GPU)
+        job = self.c.run("python a.py", gpu_enabled=True, packages=["cupy"], idempotency_key="order-2")
+        self.assertTrue(job.fallback)
+        self.assertNotIn("cancelled", Fake.state)
+        self.assertEqual(Fake.state["keys"], ["order-2:setup", "order-2", "order-2"])
 
     def test_gpu_job_without_packages_is_unchanged(self):
         self.c.run("python t.py", gpu=True)
@@ -657,6 +729,7 @@ with tf.device("/GPU:0"):
 print(tf.config.list_physical_devices("GPU"), x.device.endswith("CPU:0"), float(tf.reduce_sum(x)))
 """), "[] True 8.0")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "JAX_PLATFORMS is set on Linux only (where jobs run)")
     def test_env_for_tensorflow_jax_and_restore(self):
         self.assertEqual(run_py(self, """
 import os

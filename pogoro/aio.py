@@ -1,12 +1,16 @@
 """Async variant. It runs the synchronous client in worker threads, so behaviour
-(retries, error types, models) is identical and there is no second HTTP stack."""
+(retries, error types, models) is identical and there is no second HTTP stack.
+
+AsyncClient has every public method of Client as a coroutine; `wait`, `follow`,
+`invoke` and `logs` poll with asyncio.sleep, and `run_each` is an async
+generator. Cancelling a task in `follow` or `invoke` cancels the job."""
 
 from __future__ import annotations
 
 import asyncio
 from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .client import BudgetExceeded, Client, PogoroError, WaitTimeout
+from .client import _NO_PICKLE, BudgetExceeded, Client, PogoroError, WaitTimeout, _q, _transient
 from .models import Job, LogChunk, LogPage, Result
 
 
@@ -17,6 +21,15 @@ class AsyncClient:
     @property
     def base_url(self) -> str:
         return self._c.base_url
+
+    def __repr__(self) -> str:
+        return f"AsyncClient({self._c.base_url!r})"
+
+    def __reduce__(self) -> Any:
+        raise TypeError(_NO_PICKLE)
+
+    async def _call(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        return await asyncio.to_thread(getattr(self._c, name), *args, **kwargs)
 
     async def run(self, command: Any, legacy_command: Optional[Sequence[str]] = None, **options: Any) -> Job:
         """`Client.run`; the old form `run(image, command)` still works. The
@@ -29,6 +42,17 @@ class AsyncClient:
                      **run_options: Any) -> Result:
         """`Client.invoke` without blocking the event loop. Cancelling the task cancels the job."""
         job = await self.run(command, **run_options)
+        result = await self.follow(job.id, timeout=timeout, max_cost_usd=max_cost_usd,
+                                   max_output_bytes=max_output_bytes, on_log=on_log)
+        return await asyncio.to_thread(self._c._setup_output, job, result)
+
+    async def follow(self, job_id: str, *, timeout: float = 600.0, max_cost_usd: Optional[float] = None,
+                     max_output_bytes: int = 1 << 20, on_log: Optional[Callable[[str], Any]] = None,
+                     cancel_on_exit: bool = True) -> Result:
+        """`Client.follow`: wait for a job while reading its logs. The job is
+        cancelled on the timeout, the budget, or when the task is cancelled;
+        a passing status-read failure is waited out, and an error such as 401
+        or 404 is raised without cancelling."""
         limit = None if max_cost_usd is None else int(round(max_cost_usd * 1_000_000))
         chunks: List[str] = []
         seq = 0
@@ -36,7 +60,7 @@ class AsyncClient:
         async def drain(_job: Any = None) -> None:
             nonlocal seq
             try:
-                async for c in self.logs(job.id, after_seq=seq):
+                async for c in self.logs(job_id, after_seq=seq):
                     seq = max(seq, c.seq)
                     if on_log is not None:
                         on_log(c.text)
@@ -45,18 +69,25 @@ class AsyncClient:
                 pass  # logs are best effort
 
         try:
-            done = await self.wait(job.id, timeout=timeout, max_cost_micros=limit, on_poll=drain)
+            done = await self.wait(job_id, timeout=timeout, max_cost_micros=limit, on_poll=drain)
         except BudgetExceeded:
             raise  # wait() already cancelled it
+        except WaitTimeout:
+            if cancel_on_exit:
+                await asyncio.shield(asyncio.to_thread(self._c._cancel_quietly, job_id))
+            raise
+        except PogoroError:
+            raise  # 401, 403, 404: not cancelled
         except BaseException:
-            await asyncio.shield(asyncio.to_thread(self._c._cancel_quietly, job.id))
+            # The task was cancelled (CancelledError), interrupted, or on_log raised.
+            if cancel_on_exit:
+                await asyncio.shield(asyncio.to_thread(self._c._cancel_quietly, job_id))
             raise
         await drain()
         raw = "".join(chunks).encode("utf-8", "replace")
         truncated = len(raw) > max_output_bytes
         text = raw[-max_output_bytes:].decode("utf-8", "ignore") if truncated else raw.decode("utf-8")
-        result = Result(job=done, output=text, truncated=truncated)
-        return await asyncio.to_thread(self._c._setup_output, job, result)
+        return Result(job=done, output=text, truncated=truncated)
 
     async def run_many(self, commands: Any, **options: Any) -> List[Any]:
         """`Client.run_many` in a worker thread."""
@@ -107,10 +138,23 @@ class AsyncClient:
     async def wait(self, job_id: str, *, timeout: float = 600.0, poll: float = 1.0, backoff: float = 1.5,
                    max_poll: float = 15.0, max_cost_micros: Optional[int] = None,
                    on_poll: Optional[Callable[[Job], Any]] = None) -> Job:
+        """`Client.wait`, polling with asyncio.sleep. A passing status-read
+        failure (connection, timeout, 429, 5xx) is tried again until `timeout`."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
+        status = "unknown"
         while True:
-            job = await self.get(job_id)
+            try:
+                job = await self.get(job_id)
+            except PogoroError as e:
+                if not _transient(e):
+                    raise
+                if loop.time() >= deadline:
+                    raise WaitTimeout(job_id, status) from e
+                await asyncio.sleep(min(poll, max(0.0, deadline - loop.time())))
+                poll = min(max_poll, poll * backoff)
+                continue
+            status = job.status
             if on_poll is not None:
                 r = on_poll(job)
                 if asyncio.iscoroutine(r):
@@ -125,9 +169,101 @@ class AsyncClient:
             await asyncio.sleep(min(poll, max(0.0, deadline - loop.time())))
             poll = min(max_poll, poll * backoff)
 
-    async def submit(self, body: Dict[str, Any], *, idempotency_key: Optional[str] = None) -> Job:
-        """`Client.submit`: send a prepared POST /v1/jobs body."""
-        return await asyncio.to_thread(self._c.submit, body, idempotency_key=idempotency_key)
+    async def submit(self, body: Dict[str, Any], *, idempotency_key: Optional[str] = None, **options: Any) -> Job:
+        """`Client.submit`: send a prepared POST /v1/jobs body (with `uploads=`,
+        `transport=` and `inputs_mode=` as there)."""
+        return await asyncio.to_thread(self._c.submit, body, idempotency_key=idempotency_key, **options)
+
+    # -- the rest of Client, each in a worker thread -------------------------
+    async def plan(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._call("plan", *args, **kwargs)
+
+    async def prepare(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._call("prepare", *args, **kwargs)
+
+    async def job_size(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = await self._call("job_size")
+        return out
+
+    async def output(self, job_id: str) -> str:
+        out: str = await self._call("output", job_id)
+        return out
+
+    async def key_usage(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = await self._call("key_usage")
+        return out
+
+    async def list_keys(self) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = await self._call("list_keys")
+        return out
+
+    async def create_key(self, name: str, **kwargs: Any) -> Dict[str, Any]:
+        out: Dict[str, Any] = await self._call("create_key", name, **kwargs)
+        return out
+
+    async def update_key(self, key_id: str, **kwargs: Any) -> Dict[str, Any]:
+        out: Dict[str, Any] = await self._call("update_key", key_id, **kwargs)
+        return out
+
+    async def delete_key(self, key_id: str) -> None:
+        await self._call("delete_key", key_id)
+
+    async def host_stats(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = await self._call("host_stats")
+        return out
+
+    async def create_schedule(self, name: str, cron: str, job: Dict[str, Any], **kwargs: Any) -> Dict[str, Any]:
+        out: Dict[str, Any] = await self._call("create_schedule", name, cron, job, **kwargs)
+        return out
+
+    async def list_schedules(self) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = await self._call("list_schedules")
+        return out
+
+    async def get_schedule(self, schedule_id: str) -> Dict[str, Any]:
+        out: Dict[str, Any] = await self._call("get_schedule", schedule_id)
+        return out
+
+    async def update_schedule(self, schedule_id: str, **kwargs: Any) -> Dict[str, Any]:
+        out: Dict[str, Any] = await self._call("update_schedule", schedule_id, **kwargs)
+        return out
+
+    async def delete_schedule(self, schedule_id: str) -> None:
+        await self._call("delete_schedule", schedule_id)
+
+    async def default_project_id(self) -> str:
+        out: str = await self._call("default_project_id")
+        return out
+
+    async def upload_artifact(self, project_id: str, name: str, data: bytes, **kwargs: Any) -> str:
+        out: str = await self._call("upload_artifact", project_id, name, data, **kwargs)
+        return out
+
+    async def upload_file(self, project_id: str, name: str, path: Any, **kwargs: Any) -> str:
+        out: str = await self._call("upload_file", project_id, name, path, **kwargs)
+        return out
+
+    async def list_artifacts(self, **kwargs: Any) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = await self._call("list_artifacts", **kwargs)
+        return out
+
+    async def find_artifact(self, project_id: str, name: str, **kwargs: Any) -> Optional[str]:
+        out: Optional[str] = await self._call("find_artifact", project_id, name, **kwargs)
+        return out
+
+    async def download_artifact(self, artifact_id: str, **kwargs: Any) -> bytes:
+        out: bytes = await self._call("download_artifact", artifact_id, **kwargs)
+        return out
+
+    async def download_file(self, artifact_id: str, path: Any) -> int:
+        out: int = await self._call("download_file", artifact_id, path)
+        return out
+
+    async def put_secret(self, project_id: str, name: str, value: str) -> None:
+        await self._call("put_secret", project_id, name, value)
+
+    async def delete_secret(self, project_id: str, name: str) -> None:
+        await self._call("delete_secret", project_id, name)
 
     async def logs(self, job_id: str, *, after_seq: int = 0, limit: int = 500,
                    part: Optional[int] = None) -> AsyncIterator[LogChunk]:
@@ -136,7 +272,7 @@ class AsyncClient:
             query = {"after_seq": after_seq, "limit": limit}
             if part is not None:
                 query["part"] = int(part)
-            raw = await asyncio.to_thread(self._c._request, "GET", f"/jobs/{job_id}/logs", None, query)
+            raw = await asyncio.to_thread(self._c._request, "GET", f"/jobs/{_q(job_id)}/logs", None, query)
             page = LogPage.from_api(raw)
             if not page.chunks:
                 return
@@ -158,8 +294,10 @@ async def run_remote(fn: Callable[..., Any], args: Tuple[Any, ...], kwargs: Dict
         ac._c = client
         try:
             job = await ac.wait(job_id, timeout=call.timeout)
-        except BaseException:
-            await asyncio.shield(asyncio.to_thread(call.abort))
+        except BaseException as e:
+            # Cancel on the deadline or when the task is cancelled; not on 401/403/404.
+            if isinstance(e, WaitTimeout) or not isinstance(e, PogoroError):
+                await asyncio.shield(asyncio.to_thread(call.abort))
             raise
         return await asyncio.to_thread(call.finish, job)
     finally:

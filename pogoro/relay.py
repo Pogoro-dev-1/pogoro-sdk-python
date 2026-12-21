@@ -134,6 +134,10 @@ CODE_TEXT = {CODE_PROTOCOL: "protocol", CODE_DIGEST_MISMATCH: "input_digest_mism
 TLS_TIMEOUT_S = 10.0
 JOIN_TIMEOUT_S = 90.0
 PROBE_TIMEOUT_S = 3.0
+# Seconds a relay stream may go with nothing moving either way.
+IDLE_TIMEOUT_S = 60.0
+# The longest a whole delivery may take.
+DELIVERY_TIMEOUT_S = 6 * 3600.0
 ROUNDS = 3
 TICKET_WAIT_S = 20
 TICKET_HTTP_TIMEOUT_S = 40.0
@@ -717,16 +721,36 @@ class _Stream:
 
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         self.reader, self.writer = reader, writer
+        self.last = time.monotonic()  # the last time a byte moved, either way
+
+    idle = IDLE_TIMEOUT_S
+
+    async def _moving(self, aw: Awaitable[T]) -> T:
+        """Await `aw` while bytes keep moving on the stream in either
+        direction; RelayError once nothing has moved for `idle` seconds."""
+        task = asyncio.ensure_future(aw)
+        try:
+            while True:
+                left = self.idle - (time.monotonic() - self.last)
+                if left <= 0:
+                    raise RelayError(f"relay: nothing moved for {self.idle:.0f} s")
+                done, _ = await asyncio.wait({task}, timeout=left)
+                if done:
+                    self.last = time.monotonic()
+                    return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
 
     async def read_exactly(self, n: int) -> bytes:
         try:
-            return await self.reader.readexactly(n)
+            return await self._moving(self.reader.readexactly(n))
         except asyncio.IncompleteReadError:
             raise ConnectionError("relay stream closed") from None
 
     async def write(self, data: bytes) -> None:
         self.writer.write(data)
-        await self.writer.drain()
+        await self._moving(self.writer.drain())
 
     def close(self) -> None:
         try:
@@ -1084,7 +1108,9 @@ async def join(s: _Stream, raw_ticket: bytes, *, wait: float = JOIN_TIMEOUT_S) -
         raise RelayError("relay wire: malformed hello")
     await s.write(b"PGRL" + bytes([WIRE_VERSION, KIND_JOIN]) + struct.pack(">H", len(raw_ticket)) + raw_ticket)
     try:
-        status = (await asyncio.wait_for(s.read_exactly(1), wait))[0]
+        status = (await asyncio.wait_for(s.reader.readexactly(1), wait))[0]
+    except asyncio.IncompleteReadError:
+        raise ConnectionError("relay stream closed") from None
     except asyncio.TimeoutError:
         raise RelayError("relay: no answer from the relay in time") from None
     if status != 0:
@@ -1304,10 +1330,16 @@ class Transfer:
         body.update(transport=TRANSPORT_RELAY, inputs_mode=self.mode, relay_client_key=encode_key(self.public))
         return body
 
-    def _uploaded(self, client: "Client", u: _Upload) -> bool:
-        for a in (client._request("GET", "/artifacts") or {}).get("artifacts") or []:
+    def _listed(self, client: "Client") -> List[Dict[str, Any]]:
+        """The project's artifacts, read once for every file of the transfer."""
+        arts = (client._request("GET", "/artifacts") or {}).get("artifacts") or []
+        return [a for a in arts if isinstance(a, dict) and
+                str(a.get("project_id", self.project_id)) == str(self.project_id)]
+
+    def _uploaded(self, client: "Client", u: _Upload, listed: Optional[List[Dict[str, Any]]] = None) -> bool:
+        for a in listed if listed is not None else self._listed(client):
             if a.get("name") == u.artifact and a.get("version", UPLOAD_VERSION) == UPLOAD_VERSION and \
-                    str(a.get("project_id", self.project_id)) == str(self.project_id) and a.get("digest"):
+                    a.get("digest"):
                 return True
         return False
 
@@ -1315,8 +1347,9 @@ class Transfer:
         """Each file not uploaded before goes to the store now."""
         if self._stored:
             return
+        listed = self._listed(client)  # once for every file
         for u in self.uploads:
-            if self._uploaded(client, u):
+            if self._uploaded(client, u, listed):
                 log.info("Using %s, already uploaded (as %s)", u.local, u.artifact)
                 continue
             client.upload_file(self.project_id, u.artifact, u.local, version=UPLOAD_VERSION)
@@ -1327,8 +1360,9 @@ class Transfer:
         if self._copy_started:
             return
         pending = []
+        listed = self._listed(client)
         for u in self.uploads:
-            if self._uploaded(client, u):
+            if self._uploaded(client, u, listed):
                 continue
             pending.append((u, client._create_artifact(self.project_id, u.artifact, UPLOAD_VERSION)))
         self._copy_started = True
@@ -1345,16 +1379,31 @@ class Transfer:
         self._copy.start()
 
     # -- after the submit --------------------------------------------------
-    def deliver(self, client: "Client", job: "Job") -> "Job":
+    def deliver(self, client: "Client", job: "Job", timeout: Optional[float] = None) -> "Job":
         """Stream the inputs to whichever host holds the job (relay), and wait
-        for the durable store copy; returns the job marked with the path."""
+        for the durable store copy; returns the job marked with the path.
+
+        Delivery is bounded: by `timeout`, else DELIVERY_TIMEOUT_S (6 h; past
+        it, durable inputs are left to the store copy), and each relay stream
+        by IDLE_TIMEOUT_S with nothing moving either way. When delivery fails or is interrupted (KeyboardInterrupt),
+        the job is cancelled, since it would only wait for inputs that never
+        come, and the error names it (`details["job_id"]`)."""
         if not self.relay:
             return dataclasses.replace(job, transfer="store", transfer_note=self.note) if self.uploads else job
+        from .client import PogoroError
+        deadline = time.monotonic() + (DELIVERY_TIMEOUT_S if timeout is None else timeout)
         try:
-            path = _Sender(client, self).send(job.id)
-        finally:
-            if self._copy is not None:
-                self._copy.join()
+            try:
+                path = _Sender(client, self, deadline).send(job.id)
+            finally:
+                if self._copy is not None:
+                    # Bounded by the client's transfer_timeout: it ends once it stops making progress.
+                    self._copy.join()
+        except BaseException as e:
+            client._cancel_quietly(job.id)
+            if isinstance(e, PogoroError) and "job_id" not in (e.details or {}):
+                e.details = dict(e.details or {}, job_id=job.id)
+            raise
         return dataclasses.replace(job, transfer=path, transfer_note=self.note)
 
 
@@ -1365,8 +1414,9 @@ class _Skip(Exception):
 class _Sender:
     """Stream one job's inputs."""
 
-    def __init__(self, client: "Client", t: Transfer):
+    def __init__(self, client: "Client", t: Transfer, deadline: Optional[float] = None):
         self.client, self.t = client, t
+        self.deadline = deadline if deadline is not None else time.monotonic() + DELIVERY_TIMEOUT_S
 
     def _report(self, job_id: str, path: str, fallback: str) -> None:
         try:
@@ -1385,10 +1435,17 @@ class _Sender:
             for name in t.ranked:
                 for _ in range(2):
                     reasons: List[str] = []
+                    if time.monotonic() >= self.deadline:
+                        return self._out_of_time(job_id)
                     try:
                         sent = self._send_via(job_id, name, reasons)
                     except _InputsDone:
                         return TRANSPORT_RELAY
+                    except PogoroError as e:
+                        if e.code != "relay_timeout":
+                            log.info("Relay %s: %s; trying again.", name, e)
+                            continue
+                        return self._out_of_time(job_id)
                     except _DigestMismatch as e:
                         raise PogoroError(0, "input_digest_mismatch",
                                           f"a file changed while it was sent ({e}); submit the job again",
@@ -1411,9 +1468,23 @@ class _Sender:
                           "the job fails with inputs_unavailable. Submit it again, or use inputs_mode='durable'",
                           {"job_id": job_id})
 
+    def _out_of_time(self, job_id: str) -> str:
+        """The delivery deadline passed: durable inputs are left to the store
+        copy (the job stays queued); direct ones cannot arrive."""
+        from .client import PogoroError
+        if self.t.mode == INPUTS_DURABLE:
+            self._report(job_id, TRANSPORT_STORE, REASON_STORE)
+            log.info("No host took the inputs through a relay in time; the host takes the store copy.")
+            return TRANSPORT_STORE
+        raise PogoroError(0, "relay_timeout", f"no host took the inputs of job {job_id} in time "
+                          "(inputs_mode='direct' has no store copy)", {"job_id": job_id})
+
     def _ticket(self, job_id: str, name: str) -> Dict[str, Any]:
         from .client import PogoroError
         while True:
+            if time.monotonic() >= self.deadline:
+                raise PogoroError(0, "relay_timeout", f"no host took the inputs of job {job_id} in time",
+                                  {"job_id": job_id})
             try:
                 resp = self.client._exchange("POST", f"/jobs/{job_id}/relay-ticket",
                                              {"relay": name, "direction": "input", "wait_s": TICKET_WAIT_S},

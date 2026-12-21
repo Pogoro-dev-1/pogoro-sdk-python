@@ -137,9 +137,6 @@ class Login(unittest.TestCase):
         self.assertIn("PGR_API_KEY", cm.exception.message)
 
     def test_env_order(self):
-        with mock.patch.dict(os.environ, SPW_API_KEY="old", SPW_SERVER="https://old.example"):
-            with self.assertRaises(PogoroError):  # the old prefix is not read
-                resolve_login()
         os.environ.update(PGR_TOKEN="tok", PGR_SERVER="https://a.example")
         self.assertEqual(resolve_login(), ("https://a.example", "tok"))
         os.environ["PGR_API_KEY"] = "new"

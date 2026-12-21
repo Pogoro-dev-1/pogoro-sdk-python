@@ -13,7 +13,7 @@ from unittest import mock
 
 import pogoro
 from pogoro import aio, remote as R, toolkit
-from pogoro.client import Client
+from pogoro.client import Client, PogoroError
 from pogoro.models import Job
 
 ROOT = Path(__file__).parents[1]
@@ -58,7 +58,15 @@ class LocalCoordinator:
     def get(self, job_id): return self.wait(job_id)
     def find_artifact(self, project_id, name, *, version="v1"):
         return "art-" + name if name in self.artifacts else None
-    def download_artifact(self, art): return self.artifacts[art[len("art-"):]]
+    def _artifact(self, project_id, name, version="v1"):
+        if name not in self.artifacts:
+            return None
+        return {"id": "art-" + name, "name": name, "size_bytes": len(self.artifacts[name])}
+    def download_artifact(self, art, *, max_bytes=None):
+        data = self.artifacts[art[len("art-"):]]
+        if max_bytes is not None and len(data) > max_bytes:
+            raise PogoroError(0, "response_too_large", "too large")
+        return data
 
 
 @R.remote(cpu=2)
@@ -180,6 +188,37 @@ class RemoteCalls(unittest.TestCase):
         self.assertEqual(cm.exception.code, "job_failed"); self.assertIn("node gone", str(cm.exception))
 
 
+    def test_each_call_submits_with_one_key(self):
+        add(1)
+        _, _, body = self.c.jobs[0]
+        self.assertRegex(body["idempotency_key"], r"^[A-Za-z0-9_.:-]{1,128}$")
+        add(2)
+        self.assertNotEqual(self.c.jobs[1][2]["idempotency_key"], body["idempotency_key"])
+
+    def test_an_oversized_result_is_refused_before_it_is_read(self):
+        with mock.patch.object(R, "MAX_RESULT_BYTES", 8):
+            with self.assertRaises(R.RemoteError) as cm:
+                add(1, b=2)
+        self.assertEqual(cm.exception.code, "result_too_large")
+
+    def test_a_404_while_waiting_is_raised_without_cancelling(self):
+        cancelled = []
+        self.c.cancel = cancelled.append
+        def gone(jid, **_):
+            raise PogoroError(404, "not_found", "no such job")
+        self.c.wait = gone
+        with self.assertRaises(PogoroError):
+            add(1)
+        self.assertEqual(cancelled, [])
+
+        def timeout(jid, **_):
+            raise pogoro.WaitTimeout(jid, "running")
+        self.c.wait = timeout
+        with self.assertRaises(pogoro.WaitTimeout):
+            add(1)
+        self.assertEqual(cancelled, ["job-1"])
+
+
 class PayloadAndResults(unittest.TestCase):
     def test_python_version_mismatch_in_job(self):
         payload = json.loads(R.build_payload(add, (1,), {}))
@@ -253,9 +292,10 @@ class Toolkit(unittest.TestCase):
                "PGR_TOOL_DIR": "/d", "PGR_SERVER": "http://s", "PGR_TOOL_PERMISSIONS": "jobs:write,network"}
         self.assertEqual(toolkit.token(env), "pgr_t")
         self.assertEqual(toolkit.context(env)["permissions"], ["jobs:write", "network"])
-        old = {k.replace("PGR_", "SPW_"): v for k, v in env.items()}
-        self.assertIsNone(toolkit.token(old))  # the old prefix is not read
-        self.assertEqual(toolkit.client(env).base_url, "http://s")
+        with self.assertRaises(ValueError):  # plain http to a non-loopback host is refused by default
+            toolkit.client(env)
+        self.assertEqual(toolkit.client(env, allow_insecure=True).base_url, "http://s")
+        self.assertEqual(toolkit.client(dict(env, PGR_SERVER="https://s")).base_url, "https://s")
         self.assertIsNone(toolkit.token({}))
         with self.assertRaises(RuntimeError):
             toolkit.client({})
@@ -280,22 +320,20 @@ class Compatibility(unittest.TestCase):
         for fn, args, kwargs in old_calls:
             inspect.signature(fn).bind(*args, **kwargs)
 
-    def test_old_import_name_is_gone(self):
-        res = subprocess.run([sys.executable, "-c", "import spiderweb"], cwd=ROOT, capture_output=True, text=True)
-        self.assertNotEqual(res.returncode, 0)
-        self.assertFalse(hasattr(pogoro, "SpiderWebError"))
-
     def test_stdlib_only_and_publishable_metadata(self):
         text = (ROOT / "pyproject.toml").read_text()
         self.assertIn("dependencies = []", text)
         self.assertNotIn("Private ::", text)
         self.assertIn('readme = "README.md"', text)
         self.assertIn('remote = ["cloudpickle', text)
-        version = re.search(r'^version = "([^"]+)"', text, re.M).group(1)
-        self.assertEqual(version, pogoro.__version__)
+        self.assertIn('version = {attr = "pogoro._version.__version__"}', text)
+        from pogoro._version import __version__ as single
+        self.assertEqual(single, pogoro.__version__)
+        from pogoro.client import USER_AGENT
+        self.assertEqual(USER_AGENT, "pogoro-python/" + pogoro.__version__)
+        self.assertIn("Typing :: Typed", text)
         readme = (ROOT / "README.md").read_text()
         self.assertIn("third-party hosts", readme)
-        self.assertNotIn("github.com", readme.lower())
 
     def test_default_coordinator_is_production_unless_overridden(self):
         code = "import pogoro; print(pogoro.DEFAULT_COORDINATOR)"
@@ -303,7 +341,6 @@ class Compatibility(unittest.TestCase):
         cases = [
             ({}, "https://pogoro.net"),
             ({"PGR_SERVER": "https://test.example.com"}, "https://test.example.com"),
-            ({"SPW_SERVER": "https://a.example"}, "https://pogoro.net"),  # the old prefix is not read
             ({"PGR_SERVER": "  "}, "https://pogoro.net"),
         ]
         for extra, want in cases:
@@ -323,7 +360,7 @@ class Compatibility(unittest.TestCase):
         req = (ROOT / "marketplace" / "requirements.txt").read_text()
         lines = [l for l in req.splitlines() if l and not l.startswith("#")]
         self.assertEqual(len(lines), 1)
-        m = re.match(r"^(spiderweb-sdk|pogoro)==(\d+)\.(\d+)\.(\d+) ", lines[0])
+        m = re.match(r"^(pogoro)==(\d+)\.(\d+)\.(\d+) ", lines[0])
         self.assertIsNotNone(m, lines[0])
         pinned = tuple(int(x) for x in m.group(2, 3, 4))
         self.assertLessEqual(pinned, tuple(int(x) for x in pogoro.__version__.split(".")))

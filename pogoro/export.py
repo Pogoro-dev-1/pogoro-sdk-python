@@ -96,9 +96,10 @@ def _cpus() -> int:
         from .accel import cpu_count
         return int(cpu_count())
     except Exception:  # noqa: BLE001 - fall back to what the OS says
+        affinity = getattr(os, "sched_getaffinity", None)  # Linux only
         try:
-            return len(os.sched_getaffinity(0))
-        except (AttributeError, OSError):
+            return len(affinity(0)) if affinity is not None else (os.cpu_count() or 1)
+        except OSError:
             return os.cpu_count() or 1
 
 

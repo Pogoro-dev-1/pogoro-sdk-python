@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import tempfile
 import sys
 import threading
 import unittest
@@ -73,11 +74,16 @@ class DocumentationExamples(unittest.TestCase):
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
     @classmethod
-    def tearDownClass(cls): cls.server.shutdown()
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
     def test_every_script_runs_against_local_fake(self):
         scripts = sorted(EXAMPLES.glob("*.py")); self.assertTrue(scripts)
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        home = tmp.name  # no saved CLI sign-in is read
         for script in scripts:
-            env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(ROOT)}
+            env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(ROOT), "PGR_API_KEY": "pgr_docs_test_only_key",
+                   "HOME": home}
             result = subprocess.run([sys.executable, str(script), f"http://127.0.0.1:{self.server.server_port}"], cwd=ROOT,
                                     env=env, text=True, capture_output=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -89,6 +95,7 @@ class DocumentationExamples(unittest.TestCase):
             text = path.read_text()
             self.assertNotIn("os.environ", text)
             self.assertNotIn("sk_live_", text)
+            self.assertNotIn("pgr_", text.replace("PGR_", ""))  # keys come from PGR_API_KEY, never the source
             self.assertNotIn("STRIPE", text.upper())
     def test_negative_controls_fail(self):
         script = EXAMPLES / "job_flow.py"

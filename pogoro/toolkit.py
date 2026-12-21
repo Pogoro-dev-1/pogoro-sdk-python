@@ -48,6 +48,6 @@ def client(env: Optional[Mapping[str, str]] = None, **kwargs: Any) -> Client:
     if not tok or not server:
         raise RuntimeError("this tool has no Pogoro token: add jobs:write to its manifest permissions "
                            "and reinstall with --accept-permissions")
-    # The server is the one the CLI itself talks to, so take it as the CLI does.
-    kwargs.setdefault("allow_insecure", True)
+    # The token is sent to this server, so plain http is refused (except to
+    # a loopback address) unless the caller passes allow_insecure=True.
     return Client(server, tok, **kwargs)
