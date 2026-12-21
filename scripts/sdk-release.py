@@ -22,10 +22,8 @@ def main(argv):
     if len(argv) != 2:
         raise SystemExit(__doc__)
     dist = Path(argv[1])
-    version = re.search(r'^version = "([^"]+)"', (SDK / "pyproject.toml").read_text(), re.M).group(1)
-    init = re.search(r'__version__ = "([^"]+)"', (SDK / "pogoro" / "__init__.py").read_text()).group(1)
-    if version != init:
-        raise SystemExit(f"pyproject version {version} != pogoro.__version__ {init}")
+    # One source of truth: pogoro/_version.py (pyproject.toml reads it too).
+    version = re.search(r'__version__ = "([^"]+)"', (SDK / "pogoro" / "_version.py").read_text()).group(1)
     wheels = sorted(dist.glob(f"pogoro-{version}-py3-none-any.whl"))
     sdists = sorted(dist.glob(f"pogoro-{version}.tar.gz"))
     if len(wheels) != 1 or len(sdists) != 1:

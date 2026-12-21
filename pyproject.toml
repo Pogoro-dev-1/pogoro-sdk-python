@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pogoro"
-version = "0.5.0"
+dynamic = ["version"]
 description = "Python SDK for Pogoro: run commands and Python functions on remote CPUs and GPUs with one call"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -15,6 +15,7 @@ license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Pogoro" }]
 keywords = ["pogoro", "pgr", "jobs", "distributed", "compute", "remote", "gpu", "serverless"]
 classifiers = [
+    "Development Status :: 5 - Production/Stable",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.9",
@@ -25,11 +26,14 @@ classifiers = [
     "Operating System :: OS Independent",
     "Intended Audience :: Developers",
     "Topic :: System :: Distributed Computing",
+    "Typing :: Typed",
 ]
 
 [project.urls]
 Homepage = "https://pogoro.net"
 Repository = "https://github.com/Pogoro-dev-1/pogoro-sdk-python"
+Documentation = "https://docs.pogoro.net/sdk/python/"
+Changelog = "https://github.com/Pogoro-dev-1/pogoro-sdk-python/blob/main/CHANGELOG.md"
 Issues = "https://github.com/Pogoro-dev-1/pogoro-sdk-python/issues"
 
 [project.optional-dependencies]
@@ -44,6 +48,9 @@ relay = ["cryptography>=41"]
 
 [tool.setuptools]
 packages = ["pogoro"]
+
+[tool.setuptools.dynamic]
+version = {attr = "pogoro._version.__version__"}
 
 [tool.setuptools.package-data]
 # The CUDA library table (pogoro/cuda_libs.py reads it).

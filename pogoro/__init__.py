@@ -129,4 +129,4 @@ __all__ = [
     "DEFAULT_COORDINATOR",
     "PRODUCTION_COORDINATOR",
 ]
-__version__ = "0.5.0"
+from ._version import __version__  # noqa: E402
