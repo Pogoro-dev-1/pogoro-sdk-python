@@ -8,10 +8,13 @@ Run Python functions as Pogoro jobs from your own code. This installs the `pogor
 
 ## Usage
 
-    from pogoro import Client
+    from pogoro import toolkit
     from pogoro.remote import configure, remote
 
-    configure(Client("<server>", "<token>"))
+    configure(toolkit.client())  # the server and token the CLI gives the tool
+
+Outside a tool, `configure(pogoro.Client())` reads `PGR_API_KEY` (or your
+`pgr login`).
 
     @remote(cpu=2)
     def square(x):
@@ -26,4 +29,4 @@ Run Python functions as Pogoro jobs from your own code. This installs the `pogor
 
 ## Data and network
 
-Your function code and arguments run on third-party hosts. The SDK talks only to your Pogoro server and has no telemetry.
+Your function code and arguments run on third-party hosts. The SDK talks only to your Pogoro server and to the storage URLs it hands out, follows no redirects with your token, and has no telemetry. A `Client` cannot be pickled into a job. See [SECURITY.md](https://github.com/Pogoro-dev-1/pogoro-sdk-python/blob/main/SECURITY.md).

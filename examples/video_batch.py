@@ -143,8 +143,8 @@ def main():
     ap.add_argument("--image", help="your image with torch and opencv-python-headless")
     a = ap.parse_args()
 
-    # Against Pogoro itself: pogoro.Client() reads PGR_API_KEY.
-    client = pogoro.Client(a.url, "pgr_docs_test_only_key")
+    # The key comes from PGR_API_KEY; against Pogoro itself, pogoro.Client().
+    client = pogoro.Client(a.url)
     if a.model and a.videos:
         files = sorted(p for p in pathlib.Path(a.videos).iterdir() if p.suffix.lower() in VIDEO_TYPES)
         videos = [(p, p.name, count_frames(p, a.guess_frames)) for p in files]

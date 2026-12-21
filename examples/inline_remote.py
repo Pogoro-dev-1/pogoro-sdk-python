@@ -5,7 +5,7 @@ from pogoro.remote import configure, remote
 
 if len(sys.argv) != 2:
     raise SystemExit("usage: inline_remote.py http://127.0.0.1:PORT")
-configure(Client(sys.argv[1], "pgr_docs_test_only_key"))
+configure(Client(sys.argv[1]))  # the key comes from PGR_API_KEY
 
 
 @remote(job_class="cpu.m")

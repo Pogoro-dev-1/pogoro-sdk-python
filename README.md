@@ -33,8 +33,15 @@ export PGR_API_KEY=<your API key>
 
 The client refuses plain `http://` to anything but
 your own machine, because the key goes with every request
-(`allow_insecure=True` turns that off for a test server). `client.whoami()`
-checks that a key works.
+(`allow_insecure=True` turns that off for a test server). API requests never
+follow redirects: a 3xx raises `PogoroError` with code `redirect_refused`, so
+the key only ever goes to the server you named. `client.whoami()` checks that
+a key works.
+
+**Never ship a client to a job.** A `Client` cannot be pickled: putting one in
+a closure or an argument of a remote function raises `TypeError` instead of
+handing your API key to the host that runs the job. Inside a job, make one
+with `pogoro.Client()` (with a key from a project secret).
 
 ## Run a command
 
@@ -221,6 +228,16 @@ the job fit them:
   `gpu_required`), and with `gpu_enabled=True` a refused GPU raises the same
   error instead of falling back. Run such a job with `gpu=True`.
 
+A GPU job with packages waits for a setup job that installs them and stores
+them as `pgr-pkgs-...` artifacts in your project; later GPU jobs with the same
+packages reuse those artifacts instead of installing again, and GPU jobs of one
+client that need the same packages share one setup job while it runs. The setup job
+is sent with the GPU job's idempotency key plus `:setup`, so a retried submit
+gets the same setup job back. **These artifacts are written by the host that
+ran the setup job**, and Pogoro cannot check that host's work: a dishonest
+setup host could plant code that later GPU jobs with those packages run. See
+[SECURITY.md](https://github.com/Pogoro-dev-1/pogoro-sdk-python/blob/main/SECURITY.md).
+
 `pogoro.cuda_libs.detect(command, files, packages)` shows what was found, and
 `pogoro.cuda_libs.table()` lists every library.
 
@@ -241,7 +258,9 @@ batches = embed.run_many([batch1, batch2, batch3], parallel=3)
 
 Results come back in the order given. Each item is a command, or a dict with
 `"command"` and settings for that item only. If the API key is at its limit of
-jobs at once, `run_many` waits for one to finish instead of failing.
+jobs at once, `run_many` waits for one to finish instead of failing. A passing
+failure of one item (a dropped connection, a timeout, 429, 5xx) is ridden out
+for that item, under its key, and never cancels the batch.
 
 - `ordered=False`: results in the order the jobs finish instead.
   `result.index` is each one's place in the list you gave.
@@ -266,7 +285,7 @@ running and starts no more.
 
 `examples/video_batch.py` is a full recipe: a trained model over a folder of
 videos, one job per video (or frame range), with a price estimate from
-[docs/cpu-throughput.md](docs/cpu-throughput.md) checked against a budget
+[docs/cpu-throughput.md](https://github.com/Pogoro-dev-1/pogoro-sdk-python/blob/main/docs/cpu-throughput.md) checked against a budget
 before anything is sent.
 
 ## Same packages as on your machine
@@ -375,7 +394,13 @@ job.replayed    # True when this key had already made this job
   raises `pogoro.IdempotencyKeyReused` and submits nothing.
 - A refused submit (a 4xx) is not kept, so its key can be used again.
 - When a GPU submit is refused and the job goes to CPUs, the CPU job is sent
-  with the key plus `:cpu`.
+  with the same key (the refused submit stored nothing). When a GPU submit is
+  answered `IdempotencyKeyReused`, the CPU body is sent with that key once, so
+  the retry of a call that fell back earlier gets its CPU job back.
+- A GPU job's setup job is sent with the key plus `:setup`. One edge remains:
+  retrying with your own key after that setup job has finished (say after a
+  restart) sends a body that no longer waits for it, and so can raise
+  `IdempotencyKeyReused`; use a new key then.
 - In `run_many`, give each item its own key in its dict.
 - `client.submit(body, idempotency_key=...)` sends a body from `prepare` or
   `plan` the same way.
@@ -399,7 +424,7 @@ scores = session.run(None, {"input": frames})[0]                   # any batch s
 ONNX Runtime's own CPU code, with one thread per CPU the job may use. Both
 packages are optional; a missing one raises `export.ExportError` naming what to
 install. Measured speeds, PyTorch fp32 and bfloat16 and ONNX Runtime, are in
-[docs/cpu-throughput.md](docs/cpu-throughput.md).
+[docs/cpu-throughput.md](https://github.com/Pogoro-dev-1/pogoro-sdk-python/blob/main/docs/cpu-throughput.md).
 
 ## API keys and their limits
 
@@ -433,18 +458,31 @@ pass it by one read's worth before it is cancelled; it raises
 
 ## Timeouts, cancels and failures
 
-- `invoke` cancels the job when its wait times out (`WaitTimeout`), when you
-  interrupt it (Ctrl-C), or when it passes `max_cost_usd`. Cancelling a job
-  that already finished is not an error.
+- `invoke`, `follow` and `run_many` cancel the job when its wait times out
+  (`WaitTimeout`), when you interrupt it (Ctrl-C, or cancelling the asyncio
+  task), or when it passes `max_cost_usd`. Nothing else cancels it: a status
+  read that fails for a passing reason (a dropped connection, a timeout, 429,
+  5xx) is tried again with backoff until the timeout, and an error such as
+  401, 403 or 404 is raised without cancelling. Cancelling a job that already
+  finished is not an error.
 - A failed job is returned, not raised: check `r.ok` or call
   `r.raise_for_status()`. `r.output` keeps the last 1 MiB of output
   (`max_output_bytes`), and `r.truncated` says when it was cut.
 - A failed log read never fails or cancels the job; logs are best effort.
-- Reads are retried on 429, 502, 503 and 504 and on connection errors, with
-  backoff that honors `Retry-After`. Submits are retried the same way (and on
-  500), with one idempotency key for all tries, so a retry never starts the job
-  twice (see Retry-safe submits). A 429 for a key limit or quota is never
-  retried.
+- Reads are retried on 429, 502, 503 and 504 and on connection errors and
+  timeouts, with backoff that honors `Retry-After` seconds up to `retry_max`
+  (an HTTP date, or a negative, infinite or unreadable value, is ignored). Submits are retried the
+  same way (and on 500), with one idempotency key for all tries, so a retry
+  never starts the job twice (see Retry-safe submits). A 429 for a key limit
+  or quota is never retried, nor a TLS certificate that does not verify.
+- An answer that is not JSON raises `PogoroError` (`invalid_response`), and
+  one over 64 MiB `response_too_large`.
+- `timeout` (default 30 s) is how long an API request waits. Uploads and
+  downloads to storage have no total limit; they fail only after
+  `transfer_timeout` seconds (default 60) without progress; a PUT, which
+  reports no progress, gets at least 600 s, more for a large body. Storage URLs
+  must be https (unless `allow_insecure=True`), never get your API key, and
+  are never redirected (`redirect_refused`).
 - Mistakes the client can see (an empty command, an unknown runtime, GPU with
   packages, ...) raise `ValueError` before anything is sent.
 
@@ -506,13 +544,24 @@ like `pgr run --upload LOCAL=PATH`. `submit(body, uploads=...)` takes it too.
   `cryptography` is missing, or the job also takes stored artifacts or can run
   as parts. `"relay"` refuses in those cases instead.
 - `inputs_mode="durable"` (the default with relay or auto) also uploads a store
-  copy in the background, which the host takes if the relay stalls;
+  copy while the relay streams (`run` waits for both), which the host takes if
+  the relay stalls or no host takes the inputs within 6 hours;
   `"direct"` sends the files only through the relay (fastest start; the job
   fails `inputs_unavailable` if they stop arriving).
-- The relay list is checked with the keys in `PGR_RELAY_TICKET_PUBLIC_KEYS`
-  when set, else with the keys the coordinator names. Only inputs travel this
-  way: outputs come back through the store. The SDK uses the TLS path every
-  relay serves, not QUIC.
+- Delivery is bounded: 6 hours in all, and a relay stream is dropped after 60 s
+  with nothing moving either way. Past 6 hours, durable inputs are left to the
+  store copy and direct ones raise `PogoroError` with code `relay_timeout`.
+  When delivery fails or you interrupt it, the job is cancelled and the error
+  carries `details["job_id"]`.
+- Only inputs travel this way: outputs come back through the store. The SDK
+  uses the TLS path every relay serves, not QUIC.
+- **Trust model.** The coordinator is trusted: it names the relays, signs the
+  relay list and hands out the host's key (`peer_key`) for each job. The
+  list's signature only adds trust when you pin its keys in
+  `PGR_RELAY_TICKET_PUBLIC_KEYS`; otherwise it is checked with keys the
+  coordinator itself names. The end-to-end encryption protects your files
+  from relays and anything between you and the host, not from the
+  coordinator, and the host that runs the job sees them, as with the store.
 
 ## Run a Python function remotely
 
@@ -551,7 +600,14 @@ print(norm([3, 4]))             # 5.0
   and the job installs the same cloudpickle version when it starts (GPU jobs
   need an image that has it).
 - If the wait times out or is interrupted, the job is cancelled and its key
-  secret deleted.
+  secret deleted. A passing status-read failure is waited out; a 401, 403 or
+  404 is raised without cancelling.
+- A result larger than 1 GiB is refused (`result_too_large`) before it is
+  read.
+- Each call leaves two artifacts (its payload and its result) in the project.
+  The API has no artifact delete or paging yet, and each call reads the
+  project's artifact list once, so very many calls make that list long: use a
+  separate project for bulk work.
 
 **Your code and arguments run on third-party hosts.** Do not pass credentials as
 arguments; store them as project secrets.
@@ -628,9 +684,10 @@ The cell runs on its own, so it sees none of the notebook's variables.
 
 ## Async
 
-`pogoro.aio.AsyncClient` has the same methods as coroutines, `invoke`
-included, and `run_each` as an async generator. Cancelling the task cancels
-the job.
+`pogoro.aio.AsyncClient` has every method of `Client` as a coroutine. `wait`,
+`follow`, `invoke` and `logs` poll with `asyncio.sleep`, `run_each` is an
+async generator, and the rest run the synchronous call in a worker thread.
+Cancelling a task in `follow` or `invoke` cancels the job.
 
 ## Types
 
@@ -644,18 +701,28 @@ API errors raise `pogoro.PogoroError` with `status`, `code` and `message`.
 `WaitTimeout`, `JobFailed`, `BudgetExceeded`, `KeyLimitExceeded`,
 `IdempotencyKeyReused` and `pogoro.remote.RemoteError` are subclasses.
 
-## Moving from the old SDK
+## Artifacts
 
-The package and the import are `pogoro`; the old import name and the old error
-class name are gone, as are the old environment variable prefix and settings
-folder (use `PGR_...` and `pgr login`). `client.run(image, command)` still
-works. To move: install `pogoro`, change the import to `pogoro`, catch
-`PogoroError`, and drop the image where a runtime fits.
+```python
+pid = client.default_project_id()
+art = client.upload_file(pid, "data.bin", "data.bin")
+client.list_artifacts(project_id=pid)          # newest first, with size_bytes and digest
+client.download_file(art, "copy.bin")          # streamed to disk
+data = client.download_artifact(art, max_bytes=16 << 20)
+```
+
+## Security
+
+See [SECURITY.md](https://github.com/Pogoro-dev-1/pogoro-sdk-python/blob/main/SECURITY.md)
+for what the SDK trusts, how it handles your key, and how to report a
+vulnerability.
 
 ## Marketplace tools
 
 `pogoro.toolkit` reads the context the CLI passes to an installed tool:
-`toolkit.token()`, `toolkit.context()` and `toolkit.client()`.
+`toolkit.token()`, `toolkit.context()` and `toolkit.client()`. Like `Client`,
+`toolkit.client()` refuses plain `http://` to anything but your own machine
+unless you pass `allow_insecure=True`.
 
 ## Tests
 
@@ -663,10 +730,14 @@ works. To move: install `pogoro`, change the import to `pogoro`, catch
 python -m unittest discover -s tests
 ```
 
+See [CONTRIBUTING.md](https://github.com/Pogoro-dev-1/pogoro-sdk-python/blob/main/CONTRIBUTING.md).
+
 The tests need no network and no server: they run against local fakes.
 The relay tests that need `cryptography` are skipped without it.
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache License 2.0. See
+[LICENSE](https://github.com/Pogoro-dev-1/pogoro-sdk-python/blob/main/LICENSE) and
+[NOTICE](https://github.com/Pogoro-dev-1/pogoro-sdk-python/blob/main/NOTICE).
 

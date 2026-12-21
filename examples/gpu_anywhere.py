@@ -23,8 +23,8 @@ from pogoro.remote import configure
 
 if len(sys.argv) != 2:
     raise SystemExit("usage: gpu_anywhere.py http://127.0.0.1:PORT")
-# Against Pogoro itself: configure(pogoro.Client()) reads PGR_API_KEY.
-configure(pogoro.Client(sys.argv[1], "pgr_docs_test_only_key"))
+# The key comes from PGR_API_KEY; against Pogoro itself, configure(pogoro.Client()).
+configure(pogoro.Client(sys.argv[1]))
 
 
 @pogoro.function(gpu_enabled=True, timeout=1800)
