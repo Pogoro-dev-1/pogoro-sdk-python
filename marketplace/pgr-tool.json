@@ -1,20 +1,20 @@
 {
   "name": "pogoro.python",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "kind": "python-wheel",
   "description": "Run Python functions as Pogoro jobs inline from your code. Installs the pogoro package from PyPI, pinned by version and hash. Your code and arguments run on third-party hosts.",
   "platforms": [
     {
       "platform": "any",
-      "sha256": "968eedbd5565db1b657a8c34a11a5d3269cbc1b7fbacf5852a837764577cfcc9",
-      "size": 136839
+      "sha256": "69c7fa52f1e0c2572fdc9e00121de8097c26500c504d46363f71d984bf4ed637",
+      "size": 146914
     }
   ],
-  "entrypoint": "pogoro-0.5.0-py3-none-any.whl",
+  "entrypoint": "pogoro-0.5.1-py3-none-any.whl",
   "license": "Apache-2.0",
   "permissions": [
     "jobs:write"
   ],
   "telemetry": false,
-  "homepage": "https://pypi.org/project/pogoro/0.5.0/"
+  "homepage": "https://pypi.org/project/pogoro/0.5.1/"
 }
