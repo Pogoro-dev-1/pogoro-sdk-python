@@ -1113,6 +1113,7 @@ async def join(s: _Stream, raw_ticket: bytes, *, wait: float = JOIN_TIMEOUT_S) -
         raise ConnectionError("relay stream closed") from None
     except asyncio.TimeoutError:
         raise RelayError("relay: no answer from the relay in time") from None
+    s.last = time.monotonic()  # the idle timer starts once the other side joined
     if status != 0:
         raise _StatusError(status)
 

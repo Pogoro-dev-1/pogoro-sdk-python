@@ -514,6 +514,24 @@ class RelayDelivery(unittest.TestCase):
         asyncio.run(go())
         self.assertEqual(relay.DELIVERY_TIMEOUT_S, 6 * 3600)
 
+    def test_the_idle_timer_starts_after_a_slow_join(self):
+        async def go():
+            r = asyncio.StreamReader()
+            w = mock.Mock()
+            w.drain = mock.AsyncMock()
+            s = relay._Stream(r, w)
+            s.idle = 0.2
+
+            async def joined_late():
+                await asyncio.sleep(0.4)  # longer than `idle`, within the join wait
+                r.feed_data(b"\x00")  # the relay's status: joined
+            late = asyncio.ensure_future(joined_late())
+            await relay.join(s, b"t", wait=2)
+            await late
+            r.feed_data(b"y")
+            self.assertEqual(await s.read_exactly(1), b"y")
+        asyncio.run(go())
+
 
 if __name__ == "__main__":
     unittest.main()
