@@ -50,7 +50,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: python -m pip install --disable-pip-version-check "mypy>=1.10"
+      - run: python -m pip install --disable-pip-version-check "mypy==2.5.0"
       - name: mypy --strict (Linux)
         run: python -m mypy --strict --platform linux pogoro
       - name: mypy --strict (macOS)
@@ -73,3 +73,7 @@ jobs:
           python -m pip install --disable-pip-version-check --require-hashes -r requirements-release.txt
           SOURCE_DATE_EPOCH=1767225600 python -m build --no-isolation --outdir dist .
           python -m twine check --strict dist/*
+      - name: The sdist's tests run from the unpacked sdist
+        run: |
+          mkdir sdist-check && tar -xzf dist/pogoro-*.tar.gz -C sdist-check
+          cd sdist-check/pogoro-* && python -m unittest discover -s tests
