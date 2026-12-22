@@ -403,9 +403,9 @@ job.replayed    # True when this key had already made this job
 
 - Keys are kept for 24 hours, per account. The same key with a different job
   raises `pogoro.IdempotencyKeyReused`, and that job is not submitted. For a
-  keyed GPU job with packages, finding out may first send the setup job of
-  those packages (see below): at most one setup job per package set per
-  idempotency window.
+  keyed GPU job with packages, finding out may first send a setup job of
+  those packages (see below): at most one per try, and never more than the
+  three setup keys of a package set per idempotency window.
 - A key may not start with `pgr-setup:` or end in `:cpu` (`ValueError`): those
   are reserved for keys the SDK makes.
 - A refused submit (a 4xx) is not kept, so its key can be used again.
@@ -420,17 +420,20 @@ job.replayed    # True when this key had already made this job
   your key after that setup job succeeded (say after a restart) builds a body
   that no longer waits for it; on `IdempotencyKeyReused` the SDK sends the body
   that waited for the setup job of those packages, so the retry gets its job
-  back. The SDK finds that setup job by POSTing its key; when there was none
-  (a key reused for a changed GPU body, or the first upgrade redelivery of a
-  key from 0.5.0 or older), that POST makes one, which runs like any setup
-  job: at most one per package set per idempotency window. Any other error
-  from that POST is raised. The other way round, a retry after the packages
-  were deleted (its body now waits for a new setup job) is sent once without
-  the setup job, which can only replay. A retry whose
-  packages or options changed is a different job and raises
-  `IdempotencyKeyReused`; use a new key then. So does a retry whose setup job
-  failed after the first try was stored, after sending the next setup job
-  (`:2`).
+  back. The SDK finds that setup job by POSTing its key (`:1`, then `:2`,
+  `:3`); when there was none (a key reused for a changed GPU body, or the
+  first upgrade redelivery of a key from 0.5.0 or older), that POST makes
+  one, which runs like any setup job, and the lookup stops: at most one per
+  try. Any other error from that POST is raised. The other way round, a
+  retry after the packages were deleted (its body now waits for a new setup
+  job) is sent without the setup job, then waiting for each earlier setup
+  job of those packages; those POSTs replay or are refused and make no job,
+  though preparing the retry may have sent the next setup job. Only the
+  request that was refused is sent again: a later call with the key for
+  another job is never answered with the earlier job. A retry whose packages
+  or options changed is a different job and raises `IdempotencyKeyReused`;
+  use a new key then. A retry whose setup job failed gets its job back,
+  which does not run.
 - In `run_many`, give each item its own key in its dict.
 - `client.submit(body, idempotency_key=...)` sends a body from `prepare` or
   `plan` the same way.
