@@ -37,7 +37,7 @@
   taken as the whole body. This covers API answers, `download_artifact` and
   `download_file`.
 - `download_file` checks the file against the artifact's listed size and
-  SHA-256 (`size_mismatch`, `digest_mismatch`), and refuses an artifact that
+  SHA-256 (`GET /artifacts/{id}`) (`size_mismatch`, `digest_mismatch`), and refuses an artifact that
   lists neither (`invalid_response`). A failed download leaves no file.
 - Answers are capped:
   - an API answer at 64 MiB (`response_too_large`);
@@ -73,7 +73,8 @@
   it is raised. Waiting for a free slot under the key's limit of jobs at
   once ends at the item's `timeout`. A submit sent again (after a passing
   failure or a key limit) reuses the same relay transfer, so its body and
-  relay key stay the same and the coordinator replays it.
+  relay key stay the same and the coordinator replays it. A failed relay
+  delivery (whose job was cancelled) is not sent again.
 - Changes to GPU package setup jobs:
   - A setup job is sent with the GPU job's key plus `:setup`, so a retried
     submit gets the same setup job back.
@@ -88,7 +89,10 @@
     answer to a submit whose every try was answered). A lost or garbled
     answer, a 429 or key limit, an interrupt, or a 4xx that follows a lost
     answer or a 5xx on an earlier try never cancels it, since the GPU job
-    may be stored.
+    may be stored; such a setup job is then kept for good, so a later
+    refusal under the same key cannot cancel it either. An
+    `idempotency_key_reused` answer cancels only a setup job this client
+    surely made (not one it took over from a replay).
   - A key is never left bound to a setup job that failed or was cancelled.
     When the `:setup` replay is a failed, cancelled or unknown setup job, the
     next one is sent under `:setup:2`, `:setup:3` (up to 8, hashed down to
@@ -97,7 +101,8 @@
     packages are now stored, so the new body has no setup job) is answered
     `idempotency_key_reused` by the server. The SDK then finds the earlier
     setup job by its keyed replay and sends the body that waited for it, so
-    the redelivery gets its job back.
+    the redelivery gets its job back. A key whose earlier submit fell back
+    to CPUs gets its CPU job back first, without any setup job being sent.
 - The CPU fallback is sent under the GPU submit's own idempotency key (a
   refused submit stores nothing), not `key:cpu`. When a GPU submit is
   answered `idempotency_key_reused`, the CPU body is sent under that key, so

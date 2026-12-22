@@ -59,7 +59,8 @@ class Coordinator(unittest.TestCase):
                 and (jid is None or s["p"] == f"/v1/jobs/{jid}/cancel")]
 
     def setup_jobs(self):
-        return [j for j in self.st.jobs.values() if "pip install" in " ".join(j["command"])]
+        return [j for j in self.st.jobs.values()
+                if any(str(o.get("artifact", "")).startswith("pgr-pkgs") for o in j["body"].get("outputs") or [])]
 
     def gpu_jobs(self):
         return [j for j in self.st.jobs.values() if str(j["body"].get("class", "")).startswith("gpu")]
@@ -323,6 +324,47 @@ class SetupJobs(Coordinator):
                 self.assertEqual(self.cancels(), [])
                 self.assertTrue(all(j["status"] == "queued" for j in self.setup_jobs()))
 
+    def test_a_lost_answer_keeps_the_setup_job_for_a_later_refusal_too(self):
+        tries = self.lost_then((400, {"error": {"code": "invalid_field", "message": "no"}}, {}), 1)
+        c = self.client(max_retries=0)
+        for _ in range(2):  # the caller tries again; the second try is refused for good
+            with self.assertRaises(PogoroError):
+                c.run("python train.py", gpu=True, packages=self.PKGS, idempotency_key="again-1")
+        self.assertEqual(tries["n"], 2)
+        self.assertEqual(self.cancels(), [])
+
+    def test_a_reused_key_cancels_only_a_setup_job_surely_ours(self):
+        made = {"n": 0}
+
+        def post(h, body):
+            if h.path.split("?")[0] != "/v1/jobs":
+                return None
+            key = h.headers.get("Idempotency-Key")
+            if key.endswith(":setup") and made["n"] == 0:
+                made["n"] += 1
+                self.st.submit(key, body)  # made (by another process, say), then a 503
+                return 503, {"error": {"code": "unavailable", "message": "x"}}, {}
+            if str(body.get("class", "")).startswith("gpu"):
+                return 422, {"error": {"code": "idempotency_key_reused", "message": "reused"}}, {}
+            return None
+        self.st.hooks[("POST", "/v1/jobs")] = post
+        with self.assertRaises(IdempotencyKeyReused):
+            self.client(max_retries=2, sleep=lambda s: None, gpu_enabled=True).run(
+                "python train.py", gpu=True, packages=self.PKGS, idempotency_key="shared-1")
+        self.assertEqual(self.cancels(), [])
+
+    def test_a_fallen_back_key_is_redelivered_without_setup_jobs(self):
+        self.st.gpu_refuse = True
+        with mock.patch.object(C.Client, "_artifacts_ready", return_value=True):
+            cmd = "python -c 'import torch; torch.zeros(1).cuda()'"  # wants a GPU, may fall back
+            first = self.client(gpu_enabled=True).run(cmd, packages=self.PKGS, idempotency_key="fb-1")
+            again = self.client(gpu_enabled=True).run(cmd, packages=self.PKGS, idempotency_key="fb-1")
+        self.assertTrue(first.fallback)
+        self.assertEqual((again.replayed, again.id), (True, first.id))
+        keys = [x["key"] for x in self.st.seen if x["m"] == "POST" and x["p"] == "/v1/jobs"]
+        self.assertFalse([k for k in keys if ":setup" in k], keys)
+        self.assertEqual(self.setup_jobs(), [])
+
     def test_a_redelivery_after_the_setup_job_succeeded_gets_its_job_back(self):
         first = self.client().run("python train.py", gpu=True, packages=["pandas"], idempotency_key="queue-msg-7")
         self.st.jobs[first.setup_job]["status"] = "succeeded"
@@ -435,6 +477,18 @@ class Limits(Coordinator):
         with self.assertRaises(KeyLimitExceeded):
             c.run_many(["echo a"], timeout=0.3)
         self.assertLess(time.monotonic() - t0, 5)
+
+    def test_run_many_does_not_resend_a_job_whose_delivery_failed(self):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(kw["idempotency_key"])
+            raise PogoroError(0, "connection", "relay dropped", {"job_id": "j1"})
+        c = self.client(sleep=lambda s: None)
+        with mock.patch.object(c, "run", run):
+            with self.assertRaises(PogoroError):
+                c.run_many(["echo a"], timeout=30)
+        self.assertEqual(len(calls), 1)
 
     def test_a_repeated_key_reuses_its_transfer(self):
         with tempfile.NamedTemporaryFile(delete=False) as f:

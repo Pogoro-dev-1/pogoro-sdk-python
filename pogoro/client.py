@@ -704,7 +704,8 @@ class Client:
         return t
 
     def _submit(self, body: Dict[str, Any], setup_job: str = "", *, key: str = "", fallback: str = "",
-                relay: Optional["_relay.Transfer"] = None, attempts: Optional[List[int]] = None) -> Job:
+                relay: Optional["_relay.Transfer"] = None, attempts: Optional[List[int]] = None,
+                recover: bool = True) -> Job:
         """POST /v1/jobs. A job that waits for `setup_job` tells the client's
         setup bookkeeping whether it was sent (the setup job is then needed) or
         definitely refused (the setup job may be cancelled, see _Setups); after
@@ -727,16 +728,26 @@ class Client:
             try:
                 data, headers = self._exchange("POST", "/jobs", body, idempotency_key=key, attempts=tries)
             except IdempotencyKeyReused:
-                got = self._setups.recover(self, key, body) if keyed and not setup_job else None
+                got = None
+                if recover and keyed and not setup_job and body.get("class") in GPU_CLASSES:
+                    got = self._setups.recover(self, key, body)
                 if got is None:
                     raise
                 data, headers, setup_job = got
                 recovered = True
         except BaseException as e:
             if setup_job and not recovered:
-                # A refusal after a try whose answer was lost is in doubt: that
-                # try may have stored the job, so its setup job is kept.
-                self._setups.release(self, setup_job, used=False, give_up=_refused(e) and 0 not in tries)
+                # The job may be stored when an answer was lost or garbled, on
+                # any try, or the call was interrupted: its setup job is then
+                # kept for good (as if used), and a later definite refusal
+                # under this key cannot cancel it either.
+                maybe = 0 in tries or not isinstance(e, PogoroError) or \
+                    e.code in ("connection", "invalid_response", "response_too_large", "unknown")
+                # A reused key holds some other stored job, which may wait for a
+                # setup job this client only took over from a replay: only one
+                # it surely made itself is cancelled then.
+                self._setups.release(self, setup_job, used=maybe, give_up=_refused(e) and not maybe,
+                                     sure_only=isinstance(e, IdempotencyKeyReused))
             raise
         if setup_job and not recovered:
             self._setups.release(self, setup_job, used=True, give_up=False)
@@ -763,7 +774,9 @@ class Client:
         it and nothing else waits for it, is cancelled (see _Setups)."""
         key = key or new_idempotency_key()
         try:
-            return self._submit(*gpu, key=key, relay=relay)
+            # A reused key is tried as the CPU fallback first; the setup job
+            # recovery (see _submit) runs only when that is reused too.
+            return self._submit(*gpu, key=key, relay=relay, recover=False)
         except PogoroError as e:
             reused = isinstance(e, IdempotencyKeyReused)
             if not (reused or _gpu_refused(e)):
@@ -772,7 +785,7 @@ class Client:
                 body = cpu_body()
             except PogoroError as r:
                 if reused:
-                    raise e from None
+                    return self._recover_or(e, gpu, key, relay)
                 if r.code != "gpu_required":
                     raise
                 raise PogoroError(0, r.code, f"the GPU job was refused ({e.message}), and {r.message}",
@@ -782,7 +795,20 @@ class Client:
             try:
                 return self._submit(body, key=key, relay=relay, fallback=why)
             except IdempotencyKeyReused:
+                if reused:
+                    return self._recover_or(e, gpu, key, relay)
                 raise e from None
+
+    def _recover_or(self, e: PogoroError, gpu: Tuple[Dict[str, Any], str], key: str,
+                    relay: Optional["_relay.Transfer"]) -> Job:
+        """The GPU body sent again with setup job recovery (see _submit), when
+        it can apply; else `e` is raised."""
+        if not gpu[1] and self._setups.has_ready(key):
+            try:
+                return self._submit(*gpu, key=key, relay=relay)
+            except IdempotencyKeyReused:
+                pass
+        raise e from None
 
     def _with_packages(self, body: Dict[str, Any], packages: Optional[Sequence[str]],
                        libs: Sequence["_cuda_libs.Library"], image: Optional[str],
@@ -1332,8 +1358,8 @@ class Client:
         if not isinstance(rec, dict):
             raise PogoroError(200, "invalid_response", "the server's artifact record is malformed")
         digest, listed = rec.get("digest"), rec.get("size_bytes")
-        want_hex = digest[len("sha256:"):].lower() if isinstance(digest, str) and \
-            re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest) else None
+        m = re.fullmatch(r"(?:sha256:)?([0-9a-fA-F]{64})", digest) if isinstance(digest, str) else None
+        want_hex = m.group(1).lower() if m else None
         want_size = listed if isinstance(listed, int) and not isinstance(listed, bool) and listed >= 0 else None
         if want_hex is None and want_size is None:
             raise PogoroError(200, "invalid_response", f"artifact {artifact_id} lists no size or SHA-256 to check "
@@ -1581,7 +1607,9 @@ class _Many:
             except PogoroError as e:
                 # A passing failure (connection, 5xx) of this item's submit: the
                 # same key makes sending it again safe, and the rest go on.
-                if not _transient(e) or time.monotonic() + delay >= deadline:
+                # A failed relay delivery cancelled the job it made (details
+                # job_id): sending the key again would only replay that job.
+                if not _transient(e) or (e.details or {}).get("job_id") or time.monotonic() + delay >= deadline:
                     raise
                 client._sleep(delay)
                 delay = min(delay * 2, 30.0)
@@ -1893,8 +1921,10 @@ MAX_SETUP_TRIES = 8
 
 
 class _SetupJob:
-    def __init__(self, job_id: str, created: bool):
-        self.id, self.created = job_id, created
+    def __init__(self, job_id: str, created: bool, sure: bool = False):
+        # created: this client made it (a replay of our own lost first answer
+        # counts); sure: it made it beyond doubt (no replay at all).
+        self.id, self.created, self.sure = job_id, created, sure
         self.waiting = 0   # submits that will wait for it, not sent yet
         self.used = False  # a job that waits for it was sent
 
@@ -2006,7 +2036,7 @@ class _Setups:
             created = not job.replayed or 0 in attempts
             if job.replayed and key and _gone(client, job.id):
                 continue  # this key's earlier setup job failed or was cancelled: send the next one
-            s = _SetupJob(job.id, created=created)
+            s = _SetupJob(job.id, created=created, sure=not job.replayed)
             s.waiting = 1
             with self.lock:
                 self.jobs[ps.key] = s
@@ -2015,8 +2045,15 @@ class _Setups:
         raise PogoroError(0, "setup_failed", f"the package setup job failed {MAX_SETUP_TRIES} times for this "
                           "idempotency key; submit with a new key")
 
-    def release(self, client: "Client", setup_id: str, *, used: bool, give_up: bool) -> None:
-        """A submit that would wait for `setup_id` was sent (used) or not."""
+    def has_ready(self, key: str) -> bool:
+        with self.lock:
+            return key in self.ready
+
+    def release(self, client: "Client", setup_id: str, *, used: bool, give_up: bool,
+                sure_only: bool = False) -> None:
+        """A submit that would wait for `setup_id` was sent or may be stored
+        (used), or not. With `sure_only`, it is cancelled only if this client
+        made it beyond doubt."""
         cancel = False
         with self.lock:
             s = self.ids.get(setup_id)
@@ -2024,7 +2061,7 @@ class _Setups:
                 return
             s.waiting = max(0, s.waiting - 1)
             s.used = s.used or used
-            cancel = give_up and s.waiting == 0 and not s.used and s.created
+            cancel = give_up and s.waiting == 0 and not s.used and s.created and (s.sure or not sure_only)
         if cancel:
             self._drop(setup_id, None)
             client._cancel_quietly(setup_id)
