@@ -235,8 +235,9 @@ client that need the same packages share one lookup. A setup job's
 idempotency key comes from its package set (`pgr-setup:<sha256>`), so every
 call, retry and redelivery with the same packages, from any client, gets the
 same setup job back within the idempotency window. If it failed or was
-cancelled, the next is sent as `pgr-setup:<sha256>:2`, then `:3`; after that
-the call raises `PogoroError` with code `setup_failed`, naming the last one.
+cancelled, or succeeded but its packages are gone, the next is sent as
+`pgr-setup:<sha256>:2`, then `:3`; after that the call raises `PogoroError`
+with code `setup_failed`, naming the last one.
 **The SDK never cancels a setup job**: a GPU submit that is refused after its
 setup job was sent leaves that setup job running (it may bill for up to about
 an hour of 2-CPU time), and its output, the package cache, is reused by the
@@ -411,7 +412,10 @@ job.replayed    # True when this key had already made this job
 - When a GPU submit is refused and the job goes to CPUs, the CPU job is sent
   with the same key (the refused submit stored nothing). When a GPU submit is
   answered `IdempotencyKeyReused`, the CPU body is sent with that key once, so
-  the retry of a call that fell back earlier gets its CPU job back.
+  the retry of a call that fell back earlier gets its CPU job back (before any
+  setup job lookup below). A call that fell back on 0.5.0 stored its CPU job
+  under `key:cpu`; the coordinator answers `key` with that job, so its retry
+  gets it back too (`job.fallback` says it ran on CPUs).
 - A GPU job's setup job has its own key, from its package set. Retrying with
   your key after that setup job succeeded (say after a restart) builds a body
   that no longer waits for it; on `IdempotencyKeyReused` the SDK sends the body
@@ -419,7 +423,10 @@ job.replayed    # True when this key had already made this job
   back. The SDK finds that setup job by POSTing its key; when there was none
   (a key reused for a changed GPU body, or the first upgrade redelivery of a
   key from 0.5.0 or older), that POST makes one, which runs like any setup
-  job: at most one per package set per idempotency window. A retry whose
+  job: at most one per package set per idempotency window. Any other error
+  from that POST is raised. The other way round, a retry after the packages
+  were deleted (its body now waits for a new setup job) is sent once without
+  the setup job, which can only replay. A retry whose
   packages or options changed is a different job and raises
   `IdempotencyKeyReused`; use a new key then. So does a retry whose setup job
   failed after the first try was stored, after sending the next setup job

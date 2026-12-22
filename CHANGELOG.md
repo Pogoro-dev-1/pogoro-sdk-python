@@ -101,11 +101,12 @@
     the package set, or retry after the idempotency window. A status that
     cannot be read is raised.
   - Whether the packages are stored is decided only by a definite answer (a
-    name missing from the listing, or a 403 or 404 for its file). A passing
+    name missing from the listing, or a 403 or 404 for its file, such as
+    S3's `NoSuchKey`; a 416 is an empty file, which is stored). A passing
     storage error is retried and then raised, never read as "not stored",
     which would send a body that differs from an earlier try's.
   - Concurrent calls of one client that need the same packages share one
-    lookup.
+    lookup; when it fails, every call waiting on it gets its error.
   - The SDK never cancels a setup job (see Security).
   - Redelivering a key after its setup job succeeded (the packages are now
     stored, so the new body has no setup job) is answered
@@ -114,8 +115,16 @@
     and the redelivery gets its job back. Finding that setup job takes a
     POST of its key: when there was none (a key reused for a changed GPU
     body, or the first upgrade redelivery of a keyed GPU job with packages),
-    it makes one, at most one per package set per idempotency window.
-  - A key whose earlier submit fell back to CPUs gets its CPU job back. The
+    it makes one, at most one per package set per idempotency window. Any
+    other answer to that POST (a 429 or 408, a key limit) is raised, not
+    read as "no setup job".
+  - The other way round: redelivering a key after its packages were gone
+    (deleted or expired, so the new body waits for a new setup job) is
+    answered `idempotency_key_reused`; the SDK sends the body without the
+    setup job once. The key has a record, so that replays or is refused and
+    never makes a job.
+  - A key whose earlier submit fell back to CPUs gets its CPU job back,
+    before any of the above is tried, so that never makes a setup job. The
     GPU body is prepared first, so when that key's setup job has since died
     the redelivery sends the next one (`:2`) before the CPU job comes back;
     likewise a GPU key whose setup job died sends `:2` and then raises
@@ -131,8 +140,10 @@
   retrying a call that fell back earlier returns its CPU job. If the CPU body
   is reused too, the GPU error is raised. `fallback_idempotency_key` is kept
   but no longer used. Upgrade note: a key whose CPU fallback ran on 0.5.0
-  (under `key:cpu`) and is redelivered on 0.5.1 can start a second CPU job,
-  since 0.5.1 no longer looks at `key:cpu`.
+  (under `key:cpu`) and is redelivered on 0.5.1 gets that CPU job back: the
+  coordinator answers a key with no record of its own with the job stored
+  under its `key:cpu` key, so nothing new starts. A replayed CPU job for a
+  GPU body says so in `job.fallback`.
 - Upgrade note: 0.5.0 and older sent a GPU job's setup job under a random
   key, so a redelivery on 0.5.1 of a keyed GPU job with packages made by
   0.5.0 cannot find it. Every such redelivery of that key is answered
