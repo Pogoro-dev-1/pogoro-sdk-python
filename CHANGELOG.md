@@ -124,9 +124,11 @@
     setup job once. The key has a record, so that replays or is refused and
     never makes a job.
   - A key whose earlier submit fell back to CPUs gets its CPU job back,
-    before any of the above is tried, so that never makes a setup job. The
-    GPU body is prepared first, so when that key's setup job has since died
-    the redelivery sends the next one (`:2`) before the CPU job comes back;
+    before either resend above is tried, so those never make a setup job.
+    The GPU body is prepared first, though: when no setup job of its
+    packages exists the redelivery sends one (`:1`), and when that key's
+    setup job has since died or lost its packages it sends the next one
+    (`:2`), before the CPU job comes back;
     likewise a GPU key whose setup job died sends `:2` and then raises
     `idempotency_key_reused`.
 - Cancelling a job (`cancel`, and every cancel the SDK sends) is retried on

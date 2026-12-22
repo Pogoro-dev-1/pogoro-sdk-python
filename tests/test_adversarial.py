@@ -619,6 +619,10 @@ class SetupJobs(Coordinator):
         self.assertEqual((again.replayed, again.id), (True, first.id))
         posts = [x["body"].get("class", "cpu") for x in self.st.seen if x["m"] == "POST" and x["key"] == "K-C"]
         self.assertEqual(posts, ["gpu.s", "cpu"])
+        # Preparing the GPU body sent the one setup job of these packages
+        # (documented); the replay and resends sent none.
+        self.assertEqual(len(self.setup_jobs()), 1)
+        self.assertEqual(len(self.setup_posts()), 1)
 
     def test_waiters_on_a_failed_lookup_get_its_error(self):
         # Node final review (d): one lookup, not one per waiting call.
