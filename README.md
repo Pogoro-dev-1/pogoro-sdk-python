@@ -231,11 +231,16 @@ the job fit them:
 A GPU job with packages waits for a setup job that installs them and stores
 them as `pgr-pkgs-...` artifacts in your project; later GPU jobs with the same
 packages reuse those artifacts instead of installing again, and GPU jobs of one
-client that need the same packages share one setup job while it runs. The setup job
-is sent with the GPU job's idempotency key plus `:setup`, so a retried submit
-gets the same setup job back (if that one failed or was cancelled, the next is
-sent as `:setup:2`, and so on). A setup job is cancelled only when the GPU
-submit that needed it was definitely refused and no other job waits for it. **These artifacts are written by the host that
+client that need the same packages share one lookup. A setup job's
+idempotency key comes from its package set (`pgr-setup:<sha256>`), so every
+call, retry and redelivery with the same packages, from any client, gets the
+same setup job back within the idempotency window. If it failed or was
+cancelled, the next is sent as `pgr-setup:<sha256>:2`, then `:3`; after that
+the call raises `PogoroError` with code `setup_failed`, naming the last one.
+**The SDK never cancels a setup job**: a GPU submit that is refused after its
+setup job was sent leaves that setup job running (it may bill for up to about
+an hour of 2-CPU time), and its output, the package cache, is reused by the
+next call. **These artifacts are written by the host that
 ran the setup job**, and Pogoro cannot check that host's work: a dishonest
 setup host could plant code that later GPU jobs with those packages run. See
 [SECURITY.md](https://github.com/Pogoro-dev-1/pogoro-sdk-python/blob/main/SECURITY.md).
@@ -397,19 +402,20 @@ job.replayed    # True when this key had already made this job
 
 - Keys are kept for 24 hours, per account. The same key with a different job
   raises `pogoro.IdempotencyKeyReused` and submits nothing.
-- A key may not end in `:setup`, `:setup:N` or `:cpu` (`ValueError`): those
-  endings are reserved for the keys the SDK derives from yours.
+- A key may not start with `pgr-setup:` or end in `:cpu` (`ValueError`): those
+  are reserved for keys the SDK makes.
 - A refused submit (a 4xx) is not kept, so its key can be used again.
 - When a GPU submit is refused and the job goes to CPUs, the CPU job is sent
   with the same key (the refused submit stored nothing). When a GPU submit is
   answered `IdempotencyKeyReused`, the CPU body is sent with that key once, so
   the retry of a call that fell back earlier gets its CPU job back.
-- A GPU job's setup job is sent with the key plus `:setup`. Retrying with your
-  own key after that setup job has finished (say after a restart) builds a
-  body that no longer waits for it; the SDK then finds the setup job by its
-  key and sends the body that waited for it, so the retry gets its job back.
-  One edge remains: a retry whose packages or options changed is a different
-  job and raises `IdempotencyKeyReused`; use a new key then.
+- A GPU job's setup job has its own key, from its package set. Retrying with
+  your key after that setup job succeeded (say after a restart) builds a body
+  that no longer waits for it; on `IdempotencyKeyReused` the SDK sends the body
+  that waited for the setup job of those packages, so the retry gets its job
+  back. A retry whose packages or options changed is a different job and
+  raises `IdempotencyKeyReused`; use a new key then. So does a retry whose
+  setup job failed after the first try was stored.
 - In `run_many`, give each item its own key in its dict.
 - `client.submit(body, idempotency_key=...)` sends a body from `prepare` or
   `plan` the same way.

@@ -28,10 +28,15 @@
   `PogoroError` message, since a store or proxy can echo the presigned URL
   with its signature. The message keeps the HTTP status and an S3-style
   error `<Code>` only.
-- Idempotency keys ending in `:setup`, `:setup:N` or `:cpu` are refused
-  (`ValueError`): they are reserved for the keys the SDK derives, so a
-  caller's key cannot collide with a GPU job's setup job. A key with a
-  trailing newline is refused too.
+- The SDK never cancels setup jobs. A setup job's key comes from its package set
+  (`pgr-setup:<sha256>`), so all calls with the same packages share one setup
+  job within the idempotency window, and its output (the package cache) is
+  reused. A GPU submit that is refused after its setup job was sent leaves
+  that setup job running; it may bill for up to about an hour of 2-CPU time.
+- Idempotency keys starting with `pgr-setup:` or ending in `:cpu` are
+  refused (`ValueError`): they are reserved for keys the SDK makes, so a
+  caller's key cannot collide with a setup job. A key with a trailing
+  newline is refused too.
 - An answer cut off before its `Content-Length` raises `PogoroError` with
   code `connection` (and is retried where a read is), instead of being
   taken as the whole body. This covers API answers, `download_artifact` and
@@ -74,35 +79,34 @@
   once ends at the item's `timeout`. A submit sent again (after a passing
   failure or a key limit) reuses the same relay transfer, so its body and
   relay key stay the same and the coordinator replays it. A failed relay
-  delivery (whose job was cancelled) is not sent again.
-- Changes to GPU package setup jobs:
-  - A setup job is sent with the GPU job's key plus `:setup`, so a retried
-    submit gets the same setup job back.
-  - A key always sends the same GPU body.
-  - GPU jobs of one client that need the same packages share one setup job
-    while it runs (a failed one is replaced).
-  - A caller holds a shared setup job from the moment it looks it up.
-  - A setup job is cancelled only when this client created it (not a keyed
-    replay of an earlier one; a replay of our own lost first answer still
-    counts as ours), no job that waits for it was sent, nobody else holds
-    it, and the last submit that needed it was definitely refused (a 4xx
-    answer to a submit whose every try was answered). A lost or garbled
-    answer, a 429 or key limit, an interrupt, or a 4xx that follows a lost
-    answer or a 5xx on an earlier try never cancels it, since the GPU job
-    may be stored; such a setup job is then kept for good, so a later
-    refusal under the same key cannot cancel it either. An
-    `idempotency_key_reused` answer cancels only a setup job this client
-    surely made (not one it took over from a replay).
-  - A key is never left bound to a setup job that failed or was cancelled.
-    When the `:setup` replay is a failed, cancelled or unknown setup job, the
-    next one is sent under `:setup:2`, `:setup:3` (up to 8, hashed down to
-    128 characters).
-  - Redelivering a key in a new process after its setup job succeeded (the
-    packages are now stored, so the new body has no setup job) is answered
-    `idempotency_key_reused` by the server. The SDK then finds the earlier
-    setup job by its keyed replay and sends the body that waited for it, so
-    the redelivery gets its job back. A key whose earlier submit fell back
-    to CPUs gets its CPU job back first, without any setup job being sent.
+  delivery (whose job was cancelled) is not sent again. Once another item's error has
+  stopped the batch, a later timeout, budget overrun or interrupt still
+  cancels the jobs that are running (the first error is the one raised).
+- Changes to GPU package setup jobs (the same design in the Node and Rust
+  SDKs):
+  - A setup job's key is `pgr-setup:` and the SHA-256 of its canonical body
+    (sorted keys, no whitespace, UTF-8), so it depends only on the package
+    set and project, never on the caller's key. Every call, item, retry,
+    redelivery and process with the same packages gets the same setup job,
+    and a key always sends the same GPU body.
+  - A replayed setup job's status is read. Queued, running or succeeded is
+    used; failed, cancelled or unknown (404) moves to `pgr-setup:<sha256>:2`,
+    then `:3`, and then the call raises `setup_failed`, naming the last
+    setup job (`details["job_id"]`). A status that cannot be read is raised.
+  - Concurrent calls of one client that need the same packages share one
+    lookup.
+  - The SDK never cancels a setup job (see Security).
+  - Redelivering a key after its setup job succeeded (the packages are now
+    stored, so the new body has no setup job) is answered
+    `idempotency_key_reused`. The SDK then sends the body that waited for
+    the setup job of those packages, so the redelivery gets its job back. A
+    key whose earlier submit fell back to CPUs gets its CPU job back first,
+    and no new setup job is made.
+- Cancelling a job (`cancel`, and every cancel the SDK sends) is retried on
+  a dropped connection or a 5xx, like a read.
+- `logs` stops when the server does not move past `after_seq` (it skips
+  chunks it was already given), and `follow` stops reading logs at its
+  deadline, so a misbehaving logs endpoint cannot keep them running.
 - The CPU fallback is sent under the GPU submit's own idempotency key (a
   refused submit stores nothing), not `key:cpu`. When a GPU submit is
   answered `idempotency_key_reused`, the CPU body is sent under that key, so
@@ -111,6 +115,10 @@
   but no longer used. Upgrade note: a key whose CPU fallback ran on 0.5.0
   (under `key:cpu`) and is redelivered on 0.5.1 can start a second CPU job,
   since 0.5.1 no longer looks at `key:cpu`.
+- Upgrade note: a 0.4.x or 0.5.0 redelivery of a GPU job with packages may be
+  answered `idempotency_key_reused` once, because its stored body waits on
+  an old-style setup key (`key:setup`). The SDK cannot find that setup job,
+  so the original error is raised; use a new key for that job.
 - Remaining edge: a keyed submit whose packages or options changed between
   tries (a different body) still raises `IdempotencyKeyReused`. Use a new
   key for a changed job.
