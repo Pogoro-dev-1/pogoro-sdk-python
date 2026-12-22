@@ -485,9 +485,12 @@ class SetupJobs(Coordinator):
         self.assertEqual((again.replayed, again.id), (True, ready.id))
         # A 404 or 403 for the file, or a name missing from the listing, says it is not stored.
         names = [a["name"] for a in self.st.artifacts]
-        for code in (404, 403):
-            self.st.hooks[("GET", "/store/")] = lambda h, b, code=code: (code, b"", {})
-            self.assertFalse(self.client()._artifacts_ready("p1", names))
+        self.st.hooks[("GET", "/store/")] = lambda h, b: (404, b"", {})
+        self.assertFalse(self.client()._artifacts_ready("p1", names))
+        self.st.hooks[("GET", "/store/")] = lambda h, b: (403, b"", {})  # says nothing about the file
+        with self.assertRaises(PogoroError) as cm:
+            self.client()._artifacts_ready("p1", names)
+        self.assertEqual(cm.exception.status, 403)
         self.assertFalse(self.client()._artifacts_ready("p1", names + ["pgr-pkgs-missing"]))
         self.assertEqual(first.setup_job, self.setup_jobs()[0]["id"])
 
@@ -535,8 +538,9 @@ class SetupJobs(Coordinator):
         self.assertEqual(self.st.jobs[job.setup_job]["status"], "queued")
         self.assertEqual(self.cancels(), [])
 
-    def test_a_redelivery_whose_setup_job_died_raises_reused(self):
-        # Node's deadreplay: K's job waits on a setup job that then failed.
+    def test_a_redelivery_whose_setup_job_died_gets_its_job_back(self):
+        # Node's deadreplay: K's job waits on a setup job that then failed. The
+        # redelivery replays that job (it will not run: its setup job failed).
         for stored in (False, True):
             with self.subTest(stored=stored):
                 self.st.jobs.clear()
@@ -549,8 +553,9 @@ class SetupJobs(Coordinator):
                 self.assertNotEqual(other.setup_job, job.setup_job)
                 if stored:
                     self.store_packages()
-                with self.assertRaises(IdempotencyKeyReused):
-                    self.run_gpu("K")
+                again = self.run_gpu("K")
+                self.assertEqual((again.replayed, again.id, again.setup_job), (True, job.id, job.setup_job))
+                self.assertEqual(len(self.setup_jobs()), 2)
                 self.assertEqual(self.cancels(), [])
 
     def test_an_error_on_the_setup_lookup_is_raised_not_read_as_none(self):
@@ -658,11 +663,33 @@ class SetupJobs(Coordinator):
         self.run_gpu("E1")
         self.store_packages()
         names = [a["name"] for a in self.st.artifacts]
-        nokey = b"<?xml version='1.0'?><Error><Code>NoSuchKey</Code><Message>x</Message></Error>"
-        for code, body, want in ((403, nokey, False), (404, nokey, False), (416, b"", True), (206, b"x", True)):
-            with self.subTest(code=code):
+        def s3(code):
+            return b"<?xml version='1.0'?><Error><Code>" + code + b"</Code><Message>x</Message></Error>"
+        for code, body, want in ((403, s3(b"NoSuchKey"), False), (404, s3(b"NoSuchKey"), False), (404, b"", False),
+                                 (416, b"", True), (206, b"x", True)):
+            with self.subTest(code=code, body=body[-50:]):
                 self.st.hooks[("GET", "/store/")] = lambda h, b, code=code, body=body: (code, body, {})
                 self.assertIs(self.client()._artifacts_ready("p1", names), want)
+        # Any other 403 (an expired or skewed signature, a policy, a firewall)
+        # says nothing about the file: raised, not read as "not stored".
+        for body in (s3(b"AccessDenied"), s3(b"SignatureDoesNotMatch"), b"", b"<html>blocked</html>"):
+            with self.subTest(body=body[-50:]):
+                self.st.hooks[("GET", "/store/")] = lambda h, b, body=body: (403, body, {})
+                with self.assertRaises(PogoroError) as cm:
+                    self.client()._artifacts_ready("p1", names)
+                self.assertEqual((cm.exception.status, cm.exception.code), (403, "storage"))
+        # The API's download answer: 404 is not stored, 403 is raised.
+        saved = self.st.hooks[("GET", "/v1/artifacts/art")]
+        self.st.hooks[("GET", "/store/")] = lambda h, b: (206, b"x", {})
+        for code, want in ((404, False), (403, None)):
+            self.st.hooks[("GET", "/v1/artifacts/art")] = lambda h, b, code=code: (
+                code, {"error": {"code": "x", "message": "x"}}, {})
+            if want is None:
+                with self.assertRaises(PogoroError):
+                    self.client()._artifacts_ready("p1", names)
+            else:
+                self.assertIs(self.client()._artifacts_ready("p1", names), want)
+        self.st.hooks[("GET", "/v1/artifacts/art")] = saved
 
     def test_a_050_cpu_fallback_key_is_replayed_by_the_server(self):
         # Node final review (f): 0.5.0 sent the CPU fallback under key:cpu (or the
@@ -678,6 +705,103 @@ class SetupJobs(Coordinator):
                 self.assertEqual((again.replayed, again.id), (True, cpu["id"]))
                 self.assertIn("ran on CPUs", again.fallback)
                 self.assertEqual(len(self.st.jobs), n)
+
+    # -- the resend is always the request that was refused, re-built ---------
+    def test_a_reused_key_never_returns_the_job_of_another_request(self):
+        # adv-py4 s_wrongjob W1-W4: one client, key K sent first for a.py with
+        # packages, then for another job. The second must raise, not get a.py's job.
+        def no_pk(c):
+            return c.run("python b.py", gpu=True, idempotency_key="K")
+
+        def prepared(c):
+            img, argv, body = c.prepare("python b.py", gpu=True)
+            body.update(image=img, command=argv)
+            return c.submit(body, idempotency_key="K")
+
+        def auto(c):
+            return c.run("python -c 'import torch; torch.zeros(1).cuda()' b", gpu_enabled=True,
+                         idempotency_key="K")
+
+        def other_pk(c):
+            return c.run("python b.py", gpu=True, packages=["scipy"], idempotency_key="K")
+        for name, second, stored in (("W1", no_pk, False), ("W2", prepared, False), ("W3", auto, False),
+                                     ("W4", no_pk, True), ("other packages", other_pk, False)):
+            with self.subTest(name):
+                self.st.jobs.clear()
+                self.st.keys.clear()
+                self.st.hooks.clear()
+                self.st.artifacts = []
+                c = self.client(gpu_enabled=True) if second is auto else self.client()
+                if stored:
+                    self.run_gpu("warm", client=c)
+                    self.store_packages()
+                cmd = "python -c 'import torch; torch.zeros(1).cuda()' a" if second is auto else "python a.py"
+                c.run(cmd, gpu=True if second is not auto else None, packages=self.PKGS, idempotency_key="K")
+                setups = {j["id"] for j in self.setup_jobs()}
+                n = len(self.st.jobs)
+                with self.assertRaises(IdempotencyKeyReused):
+                    second(c)
+                # No job but a setup job its own preparation needs (other packages).
+                self.assertEqual(len(self.st.jobs) - n, len({j["id"] for j in self.setup_jobs()} - setups))
+
+    def test_packages_deleted_after_the_setup_job_succeeded(self):
+        # adv-py4 s_deleted D1: K waited on :1, which succeeded; the packages
+        # were deleted; a redelivery escalates to :2 and must still replay K.
+        first = self.run_gpu("D1")
+        self.store_packages()
+        self.st.artifacts = []  # deleted
+        for _ in range(2):
+            again = self.run_gpu("D1")
+            self.assertEqual((again.replayed, again.id, again.setup_job), (True, first.id, first.setup_job))
+        self.assertEqual(len(self.setup_jobs()), 2)  # :1 and the :2 the redelivery prepared
+        # At most 3 POSTs with the key per redelivery: body, then without, then :1.
+        self.st.seen.clear()
+        self.run_gpu("D1")
+        self.assertEqual(len([x for x in self.st.seen if x["m"] == "POST" and x["key"] == "D1"]), 3)
+
+    def test_a_key_that_waited_on_2_is_replayed_once_2_succeeded(self):
+        # adv-py4 s_deleted D2: :1 succeeded and its packages were deleted, so K
+        # waited on :2; :2 succeeded (the packages are stored again).
+        self.run_gpu("warm")
+        self.store_packages()
+        self.st.artifacts = []
+        first = self.run_gpu("D2")
+        self.assertEqual(self.setup_posts()[-1], setup_idempotency_key(self.st.jobs[first.setup_job]["body"], 2))
+        self.store_packages()
+        again = self.run_gpu("D2")
+        self.assertEqual((again.replayed, again.id, again.setup_job), (True, first.id, first.setup_job))
+        self.assertEqual(len(self.setup_jobs()), 2)
+
+    def test_a_misused_key_makes_at_most_one_setup_job_per_redelivery(self):
+        # K holds another GPU job; the packages are stored (:1 succeeded).
+        self.run_gpu("warm")
+        self.store_packages()
+        self.st.submit("taken", {"image": "other", "command": ["x"], "class": "gpu.s"})
+        for _ in range(4):
+            with self.assertRaises(IdempotencyKeyReused):
+                self.run_gpu("taken")
+        # :2 was made by the first lookup; while it is queued no later key is tried.
+        self.assertEqual(len(self.setup_jobs()), 2)
+        self.store_packages()  # :2 succeeded
+        for _ in range(4):
+            with self.assertRaises(IdempotencyKeyReused):
+                self.run_gpu("taken")
+        self.assertEqual(len(self.setup_jobs()), 3)  # :3, and never more than the three keys
+        self.store_packages()
+        for _ in range(2):
+            with self.assertRaises(IdempotencyKeyReused):
+                self.run_gpu("taken")
+        self.assertEqual(len(self.setup_jobs()), 3)
+        self.assertEqual(self.cancels(), [])
+
+    def test_a_replayed_cpu_job_for_a_gpu_true_body_says_so(self):
+        # A 0.5.0 key:cpu record, redelivered with gpu=True and packages.
+        from tests._coordinator import cpu_fallback_key
+        _, cpu, _ = self.st.submit(cpu_fallback_key("G"), {"image": "python:3.12-slim", "command": ["y"]})
+        again = self.run_gpu("G")
+        self.assertEqual((again.replayed, again.id), (True, cpu["id"]))
+        self.assertIn("ran on CPUs", again.fallback)
+        self.assertEqual(again.setup_job, "")  # a CPU job waits for no setup job
 
     def test_redeliveries_after_a_cpu_fallback_create_no_setup_job(self):
         # Node's exhaust A: a key whose GPU submit fell back, redelivered seven times.

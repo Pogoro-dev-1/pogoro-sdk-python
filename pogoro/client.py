@@ -205,13 +205,19 @@ def _storage_reason(e: BaseException) -> str:
     return str(e) if isinstance(e, (TimeoutError, socket.timeout, ConnectionError)) and str(e) else type(e).__name__
 
 
+def _storage_code(body: bytes) -> str:
+    """An S3-style error body's `<Code>` (such as NoSuchKey), else ""."""
+    m = re.search(rb"<Code>([A-Za-z0-9_.-]{1,64})</Code>", body or b"")
+    return m.group(1).decode("ascii") if m else ""
+
+
 def _storage_error_text(status: int, body: bytes) -> str:
     """What a storage error says, without anything a store or proxy may have
     echoed from the presigned URL (its signature): only an S3-style error
     `<Code>`, else the status."""
-    m = re.search(rb"<Code>([A-Za-z0-9_.-]{1,64})</Code>", body or b"")
-    if m:
-        return f"storage answered HTTP {status} ({m.group(1).decode('ascii')})"
+    code = _storage_code(body)
+    if code:
+        return f"storage answered HTTP {status} ({code})"
     return f"storage answered HTTP {status}"
 
 
@@ -711,6 +717,7 @@ class Client:
         one did (they were gone since), so a redelivery gets its job back."""
         keyed = bool(key)
         key = key or new_idempotency_key()
+        built = body  # what the caller built, before any relay fields
         if relay is not None:
             try:
                 body = relay.attach(self, body)
@@ -722,12 +729,19 @@ class Client:
         except IdempotencyKeyReused:
             got = None
             if recover and keyed and body.get("class") in GPU_CLASSES:
-                got = self._setups.recover(self, key, relay, setup_job)
+                got = self._setups.recover(self, key, built, setup_job, relay)
             if got is None:
                 raise
             data, headers, setup_job = got
         job = _job(data)
         replayed = str((headers or {}).get(REPLAYED_HEADER) or "").strip().lower() == "true"
+        if replayed and body.get("class") in GPU_CLASSES and job.job_class not in GPU_CLASSES:
+            # A CPU job (it has no class) for a GPU body: an earlier submit with
+            # this key fell back, or the coordinator answered a key with no
+            # record of its own with the job under its 0.5.0 fallback key (key:cpu).
+            fallback = fallback or "an earlier submit with this idempotency key ran on CPUs"
+        if fallback:
+            setup_job = ""  # a CPU job waits for no setup job
         if fallback or replayed or setup_job:
             job = dataclasses.replace(job, fallback=fallback, replayed=replayed, setup_job=setup_job)
         if relay is not None:
@@ -752,13 +766,7 @@ class Client:
             # A reused key is tried as the CPU fallback first, so a key that fell
             # back never makes a setup job; the setup job recovery (see _submit)
             # runs only when that is reused too.
-            job = self._submit(*gpu, key=key, relay=relay, recover=False)
-            if job.replayed and job.job_class not in GPU_CLASSES:
-                # A CPU job (it has no class) for a GPU body: the coordinator
-                # answers a key with no record of its own with the job stored
-                # under its 0.5.0 fallback key (key:cpu).
-                job = dataclasses.replace(job, fallback="an earlier submit with this idempotency key ran on CPUs")
-            return job
+            return self._submit(*gpu, key=key, relay=relay, recover=False)
         except PogoroError as e:
             reused = isinstance(e, IdempotencyKeyReused)
             if not (reused or _gpu_refused(e)):
@@ -820,9 +828,12 @@ class Client:
         written (a job's output is listed from the moment the job starts).
 
         Only a definite answer says no: a name missing from the listing, or a
-        403 or 404 for its file. A passing failure (5xx, 429, a dropped
-        connection, a timeout) is retried and then raised, never read as "not
-        stored" (that would send a body that differs from an earlier try's)."""
+        404 for its file (or a 403 whose S3 code is NoSuchKey). A 403 otherwise
+        (an expired or skewed signature, a policy, a firewall) says nothing
+        about the file and is raised; a passing failure (5xx, 429, a dropped
+        connection, a timeout) is retried and then raised. Neither is read as
+        "not stored", which would send a body that differs from an earlier
+        try's."""
         found: Dict[str, str] = {}
         wanted = set(names)
         for a in self.list_artifacts(project_id=project_id):
@@ -835,7 +846,7 @@ class Client:
             try:
                 got = self._request("GET", f"/artifacts/{_q(found[n])}/get")
             except PogoroError as e:
-                if e.status in (403, 404):
+                if e.status == 404:
                     return False
                 raise
             url = got.get("url") if isinstance(got, dict) else None
@@ -847,8 +858,8 @@ class Client:
 
     def _file_written(self, url: str) -> bool:
         """Whether a presigned file exists: its first byte is read (416: an empty
-        file, which exists). 403 or 404: it does not. A passing failure is
-        retried like a read, then raised."""
+        file, which exists). 404, or 403 NoSuchKey: it does not. Another 403 is
+        raised; a passing failure is retried like a read, then raised."""
         attempt = 0
         while True:
             try:
@@ -857,7 +868,7 @@ class Client:
             except PogoroError as e:
                 if e.status == 416:
                     return True
-                if e.status in (403, 404):
+                if e.status == 404 or (e.status == 403 and e.details.get("storage_code") == "NoSuchKey"):
                     return False
                 if not _transient(e) or attempt >= self.max_retries:
                     raise
@@ -1442,7 +1453,9 @@ class Client:
                 raise _redirect_refused(e) from None
             body = e.read(1 << 12)
             e.close()
-            raise PogoroError(e.code, "storage", _storage_error_text(e.code, body)) from None
+            code = _storage_code(body)
+            raise PogoroError(e.code, "storage", _storage_error_text(e.code, body),
+                              {"storage_code": code} if code else None) from None
         except _NETWORK_ERRORS as e:
             raise PogoroError(0, "connection", _storage_reason(e)) from None
 
@@ -1945,22 +1958,28 @@ def setup_idempotency_key(setup_body: Mapping[str, Any], n: int = 1) -> str:
         ("" if n <= 1 else f":{n}")
 
 
+def _setup_now(client: "Client", job: Job) -> Optional[Job]:
+    """A submitted setup job as it is now: a replay is read again for its
+    status (None: the server has forgotten it, 404); a read that keeps failing
+    is raised, not guessed."""
+    if not job.replayed:
+        return job
+    try:
+        return client.get(job.id)
+    except PogoroError as e:
+        if e.status == 404:
+            return None
+        raise
+
+
 def _setup_alive(client: "Client", job: Job, stored: Optional[Callable[[], bool]] = None) -> bool:
     """Whether a setup job can still give its packages: queued, running or
     succeeded. Failed, cancelled (or another end without success) and 404 are
-    not, nor (with `stored`) one that succeeded but whose packages are gone.
-    A replay is read again for its status; a read that keeps failing is
-    raised, not guessed."""
-    if job.replayed:
-        try:
-            job = client.get(job.id)
-        except PogoroError as e:
-            if e.status == 404:
-                return False
-            raise
-    if job.done and not job.succeeded:
+    not, nor (with `stored`) one that succeeded but whose packages are gone."""
+    now = _setup_now(client, job)
+    if now is None or (now.done and not now.succeeded):
         return False
-    return not (job.succeeded and stored is not None and not stored())
+    return not (now.succeeded and stored is not None and not stored())
 
 
 class _Setups:
@@ -1978,6 +1997,10 @@ class _Setups:
         # Caller keys of GPU bodies with packages: the package set, project and
         # body before its packages, what the reused-key resend needs (see recover).
         self.ready: "OrderedDict[str, Tuple[_gpu_setup.PackageSet, str, Dict[str, Any]]]" = OrderedDict()
+        # Setup job id -> the ids of the earlier setup keys (:1 .. :n-1) of its
+        # package set that were dead when it was sent: what an earlier submit
+        # with a key may have waited for (see recover).
+        self.passed: "OrderedDict[str, Tuple[str, ...]]" = OrderedDict()
 
     def remember(self, key: str, ps: "_gpu_setup.PackageSet", project: str, body: Dict[str, Any]) -> None:
         with self.lock:
@@ -2018,9 +2041,9 @@ class _Setups:
             fut.set_result(setup)
             return setup
 
-    @staticmethod
-    def _find(client: "Client", ps: "_gpu_setup.PackageSet", project: str, body: Dict[str, Any]) -> str:
+    def _find(self, client: "Client", ps: "_gpu_setup.PackageSet", project: str, body: Dict[str, Any]) -> str:
         last = ""
+        passed: List[str] = []
         for n in range(1, MAX_SETUP_TRIES + 1):
             # Sent as the exact bytes its key is hashed from, so the Node, Rust and
             # Python SDKs share one setup job. A 5xx or connection error is retried
@@ -2028,8 +2051,14 @@ class _Setups:
             job = client._submit(body, key=setup_idempotency_key(body, n), canonical=True)
             # One that succeeded but whose packages are gone (deleted, expired) is dead too.
             if _setup_alive(client, job, lambda: client._artifacts_ready(project, ps.artifacts)):
+                with self.lock:  # before the lookup's waiters are given the id
+                    self.passed[job.id] = tuple(passed)
+                    self.passed.move_to_end(job.id)
+                    while len(self.passed) > self.MAX_KEYS:
+                        self.passed.popitem(last=False)
                 return job.id
             last = job.id
+            passed.append(job.id)
         raise PogoroError(0, "setup_failed", f"the package setup job for these packages failed or lost its output "
                           f"{MAX_SETUP_TRIES} times (the last was {last}; see its logs). Change the package set to "
                           "try again now, or retry after the idempotency window (24 hours), when these setup "
@@ -2039,39 +2068,60 @@ class _Setups:
         with self.lock:
             return key in self.ready
 
-    def recover(self, client: "Client", key: str, relay: Optional["_relay.Transfer"] = None,
-                sent_setup: str = "") -> Optional[Tuple[Any, Any, str]]:
-        """A keyed GPU submit with packages was answered `idempotency_key_reused`:
-        the earlier submit with this key may have been built when the packages
-        were in another state. Send that body, built the same way and so the
-        same bytes, which replays that submit. Returns (data, headers, setup
-        id), or None when nothing explains it or that body is reused too.
+    def recover(self, client: "Client", key: str, sent: Dict[str, Any], sent_setup: str = "",
+                relay: Optional["_relay.Transfer"] = None) -> Optional[Tuple[Any, Any, str]]:
+        """A keyed GPU submit with packages, `sent` (as built, before any relay
+        fields), was answered `idempotency_key_reused`: the earlier submit with
+        this key may have been built when the packages were in another state.
+        Send that body, built the same way and so the same bytes, which
+        replays that submit. Returns (data, headers, setup id), or None when
+        nothing explains it or those bodies are reused too.
+
+        Every body resent is `sent` with only its setup job changed: when
+        `sent` is not the body remembered for this key (another call with the
+        key, say without packages), nothing is resent.
 
         Sent with a setup job (`sent_setup`; the packages were gone): the body
-        without one is sent. The key has a record, so this replays or is
-        refused, and never makes a job.
+        without one, then the bodies that waited for each earlier setup key of
+        these packages that was dead when `sent_setup` was sent (at most 3
+        POSTs). The key has a record, so these replay or are refused, and never
+        make a job.
 
         Sent without one (the packages are stored): the body that waited for
-        the setup job of these packages (a succeeded one included). Finding
-        that job takes a POST of its key: when none was made, that makes one
-        (at most one per package set per idempotency window), which is left to
-        run like any setup job. Any error but the replay itself (a 429, 408,
-        key limit, failed status read) is raised, never read as "none"."""
+        `pgr-setup:<sha256>`, then `:2`, `:3` (a dead one included: the earlier
+        submit may have been sent before it died). Finding each takes a POST
+        of its key; one that makes a job ends the lookup (the earlier submit cannot
+        have waited for it), and that job is left to run like any setup job. A
+        later key is tried only after one that ended (failed, cancelled,
+        unknown or succeeded): no SDK sends `:n+1` while `:n` is queued or
+        running. Any error but the replay itself (a 429, 408, key limit,
+        failed status read) is raised, never read as "none"."""
         with self.lock:
             got = self.ready.get(key)
+            passed = self.passed.get(sent_setup, ()) if sent_setup else ()
         if got is None:
             return None
         ps, project, pre = got
+        if json.dumps(_gpu_setup.add_packages(pre, ps, project, sent_setup or None)) != json.dumps(sent):
+            return None  # not the body remembered for this key
         if sent_setup:
-            return self._resend(client, key, relay, _gpu_setup.add_packages(pre, ps, project, None), "")
+            for setup in ("",) + passed[:MAX_SETUP_TRIES - 1]:
+                done = self._resend(client, key, relay, _gpu_setup.add_packages(pre, ps, project, setup or None), setup)
+                if done is not None:
+                    return done
+            return None
         setup_body = _gpu_setup.setup_job(ps, project)
         for n in range(1, MAX_SETUP_TRIES + 1):
             job = client._submit(setup_body, key=setup_idempotency_key(setup_body, n), canonical=True)
             if not job.replayed:
                 return None  # there was none (the one just sent is not cancelled either)
-            if not _setup_alive(client, job):
-                continue  # the earlier submit would have waited for the next one
-            return self._resend(client, key, relay, _gpu_setup.add_packages(pre, ps, project, job.id), job.id)
+            # Even a dead one: the earlier submit may have been sent before it died.
+            done = self._resend(client, key, relay, _gpu_setup.add_packages(pre, ps, project, job.id), job.id)
+            if done is not None:
+                return done
+            now = _setup_now(client, job)
+            if now is not None and not now.done:
+                return None  # queued or running: nobody went on to the next key
         return None
 
     @staticmethod
