@@ -1,6 +1,8 @@
 """A fake coordinator that keeps idempotency keys like the real one (a replay for
-the same key and body, 422 idempotency_key_reused for another body), with hooks
-to garble, delay or refuse any answer. 127.0.0.1 only."""
+the same key and the same raw request bytes, 422 idempotency_key_reused for
+other bytes), with hooks to garble, delay or refuse any answer. 127.0.0.1 only.
+
+`State(seq_ids=True)` names jobs j1, j2, ... so request bytes are repeatable."""
 import json
 import threading
 import time
@@ -9,8 +11,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 class State:
-    def __init__(self):
+    def __init__(self, seq_ids=False):
         self.lock = threading.Lock()
+        self.seq_ids = seq_ids
+        self.n = 0
+        self.raws = []      # (key, raw bytes) of every job submit
         self.keys = {}      # idem key -> (body_json, job)
         self.jobs = {}      # id -> job dict
         self.seen = []      # requests
@@ -18,8 +23,11 @@ class State:
         self.gpu_refuse = False
         self.artifacts = []
 
-    def submit(self, key, body):
-        canon = json.dumps(body, sort_keys=True)
+    def submit(self, key, body, raw=None):
+        """`raw`: the request's bytes, which the server hashes (a test that stores
+        a job by hand without them gets json.dumps(body), as the SDK sends a
+        main job)."""
+        canon = raw if raw is not None else json.dumps(body).encode()
         with self.lock:  # one key at a time, as the real server does
             if key in self.keys:
                 prev, job = self.keys[key]
@@ -28,7 +36,9 @@ class State:
                 return 201, job, {"Idempotent-Replayed": "true"}
             if self.gpu_refuse and body.get("class", "").startswith("gpu"):
                 return 400, {"error": {"code": "bad_request", "message": "no GPU hosts"}}, {}
-            job = {"id": str(uuid.uuid4()), "status": "queued", "image": body.get("image", ""),
+            self.n += 1
+            job = {"id": f"j{self.n}" if self.seq_ids else str(uuid.uuid4()), "status": "queued",
+                   "image": body.get("image", ""),
                    "command": body.get("command", []), "cost_micros": 0, "body": body}
             self.keys[key] = (canon, job)
             self.jobs[job["id"]] = job
@@ -59,6 +69,7 @@ def make_handler(st):
             except ValueError:
                 body = raw
             path = self.path.split("?")[0]
+            self.raw_body = raw
             st.seen.append({"m": self.command, "p": path, "key": self.headers.get("Idempotency-Key"),
                             "auth": self.headers.get("Authorization"), "body": body})
             for (m, pre), fn in list(st.hooks.items()):
@@ -69,7 +80,8 @@ def make_handler(st):
                     if out is not None:
                         return self.send(*out)
             if self.command == "POST" and path == "/v1/jobs":
-                return self.send(*st.submit(self.headers.get("Idempotency-Key"), body))
+                st.raws.append((self.headers.get("Idempotency-Key"), raw))
+                return self.send(*st.submit(self.headers.get("Idempotency-Key"), body, raw))
             if self.command == "GET" and path.startswith("/v1/jobs/") and path.count("/") == 3:
                 j = st.jobs.get(path.rsplit("/", 1)[1])
                 if j is None:

@@ -3,6 +3,7 @@ garbled job answers, setup job bookkeeping, redelivery, relay and async
 cancels, deadlines, bounded output and run_many's stop rules."""
 
 import asyncio
+import dataclasses
 import hashlib
 import json
 import os
@@ -13,7 +14,7 @@ import time
 import unittest
 from unittest import mock
 
-from pogoro import Client, PogoroError, WaitTimeout, relay
+from pogoro import Client, PogoroError, WaitTimeout, gpu_setup, relay
 from pogoro import client as C
 from pogoro.aio import AsyncClient
 from pogoro.client import IdempotencyKeyReused, KeyLimitExceeded, _Tail, setup_idempotency_key
@@ -216,7 +217,7 @@ class SetupJobs(Coordinator):
         return n
 
     def lose(self, h, body):
-        self.st.submit(h.headers.get("Idempotency-Key"), body)  # stored, but the answer is lost
+        self.st.submit(h.headers.get("Idempotency-Key"), body, h.raw_body)  # stored, but the answer is lost
         h.close_connection = True
         h.connection.close()
         return "handled"
@@ -267,6 +268,8 @@ class SetupJobs(Coordinator):
             self.run_gpu("e4")
         self.assertEqual(cm.exception.code, "setup_failed")
         self.assertIn(third.setup_job, cm.exception.message)
+        self.assertIn("Change the package set", cm.exception.message)
+        self.assertIn("idempotency window", cm.exception.message)
         self.assertEqual(cm.exception.details["job_id"], third.setup_job)
         self.assertEqual(len(self.setup_jobs()), 3)
         self.assertEqual(self.cancels(), [])
@@ -427,7 +430,7 @@ class SetupJobs(Coordinator):
             if what == "lost":
                 return self.lose(h, body)
             if what == "fivexx":
-                self.st.submit(h.headers.get("Idempotency-Key"), body)
+                self.st.submit(h.headers.get("Idempotency-Key"), body, h.raw_body)
                 return 500, {"error": {"code": "internal", "message": "oops"}}, {}
             return None
         self.hook_gpu_post(mixed)
@@ -444,9 +447,85 @@ class SetupJobs(Coordinator):
     def test_a_reused_key_with_no_earlier_setup_job_still_raises(self):
         self.st.submit("taken", {"image": "other", "command": ["x"]})
         with mock.patch.object(C.Client, "_artifacts_ready", return_value=True):
-            with self.assertRaises(IdempotencyKeyReused):
-                self.run_gpu("taken")
+            for _ in range(3):
+                with self.assertRaises(IdempotencyKeyReused):
+                    self.run_gpu("taken")
+        # Looking for the earlier setup job made one (a POST is the only way to
+        # look), and only one however often it is tried; it is not cancelled.
+        self.assertEqual(len(self.setup_jobs()), 1)
+        self.assertEqual(len(self.st.jobs), 2)
         self.assertEqual(self.cancels(), [])
+
+    def test_a_passing_storage_error_is_not_read_as_not_stored(self):
+        # adv-py3 s_setup I: a redelivery whose readiness check hits a 503.
+        first = self.run_gpu("I2")
+        self.store_packages()
+        ready = self.run_gpu("I2b")  # packages stored: no setup job
+        self.assertEqual(ready.setup_job, "")
+        n = len(self.st.jobs)
+        for route in ("/store/", "/v1/artifacts/art"):
+            with self.subTest(route=route):
+                saved = self.st.hooks[("GET", route)]
+                self.st.hooks[("GET", route)] = lambda h, b: (503, {"error": {"code": "unavailable", "message": "x"}}, {})
+                with self.assertRaises(PogoroError) as cm:
+                    self.run_gpu("I2b", max_retries=2, sleep=lambda s: None)
+                self.assertEqual(cm.exception.status, 503)
+                self.assertEqual(len(self.st.jobs), n)  # nothing sent with a different body
+                self.st.hooks[("GET", route)] = saved
+        # A 503 that passes is ridden out.
+        fails = {"n": 0}
+
+        def once(h, b):
+            fails["n"] += 1
+            if fails["n"] == 1:
+                return 503, {"error": {"code": "unavailable", "message": "x"}}, {}
+            return 206, b"x", {"Content-Range": "bytes 0-0/1"}
+        self.st.hooks[("GET", "/store/")] = once
+        again = self.run_gpu("I2b", max_retries=2, sleep=lambda s: None)
+        self.assertEqual((again.replayed, again.id), (True, ready.id))
+        # A 404 or 403 for the file, or a name missing from the listing, says it is not stored.
+        names = [a["name"] for a in self.st.artifacts]
+        for code in (404, 403):
+            self.st.hooks[("GET", "/store/")] = lambda h, b, code=code: (code, b"", {})
+            self.assertFalse(self.client()._artifacts_ready("p1", names))
+        self.assertFalse(self.client()._artifacts_ready("p1", names + ["pgr-pkgs-missing"]))
+        self.assertEqual(first.setup_job, self.setup_jobs()[0]["id"])
+
+    def test_a_succeeded_setup_job_whose_packages_are_gone_is_dead(self):
+        # adv-py3 s_setup J.
+        first = self.run_gpu("J1")
+        self.st.jobs[first.setup_job]["status"] = "succeeded"  # but nothing is stored
+        job = self.run_gpu("J2")
+        self.assertNotEqual(job.setup_job, first.setup_job)
+        self.assertEqual(self.setup_posts()[-1], setup_idempotency_key(self.st.jobs[first.setup_job]["body"], 2))
+        self.assertEqual(self.st.jobs[job.id]["body"]["after"], [job.setup_job])
+
+    def test_the_resend_sends_the_exact_bytes_of_the_first_submit(self):
+        # The server hashes raw bytes: the body that waited for the setup job is
+        # rebuilt by add_packages, so its keys come in the same order, also when
+        # the package set adds an env (adv-py3 s_setup R).
+        orig = gpu_setup.package_set
+
+        def with_env(*a, **kw):
+            ps = orig(*a, **kw)
+            return dataclasses.replace(ps, env=(("PGR_TEST_ENV", "1"),)) if ps is not None else ps
+        for kw in ({}, {"env": {"A": "1"}}):
+            with self.subTest(**kw):
+                self.st.jobs.clear()
+                self.st.keys.clear()
+                self.st.hooks.clear()
+                self.st.raws.clear()
+                self.st.artifacts = []
+                with mock.patch.object(gpu_setup, "package_set", with_env):
+                    first = self.run_gpu("R1", **{}) if not kw else self.client().run(
+                        "python train.py", gpu=True, packages=self.PKGS, idempotency_key="R1", **kw)
+                    self.assertIn("PGR_TEST_ENV", self.st.jobs[first.id]["body"]["env"])
+                    self.store_packages()
+                    again = self.client().run("python train.py", gpu=True, packages=self.PKGS,
+                                              idempotency_key="R1", **kw)
+                self.assertEqual((again.replayed, again.id), (True, first.id))
+                raws = [raw for k, raw in self.st.raws if k == "R1"]
+                self.assertEqual(raws[0], raws[-1])
 
     def test_a_changed_body_under_the_same_key_raises_and_leaves_the_setup_job(self):
         # Node's ownreplay429 B: the caller changed an option under the same key.
@@ -491,6 +570,14 @@ class SetupJobs(Coordinator):
         self.assertEqual((again.replayed, again.id), (True, first.id))
         self.assertEqual(self.setup_posts(), [])
         self.assertEqual(self.cancels(), [])
+        # Its setup job died: the redelivery prepares the GPU body first, so it
+        # sends one :2 setup job (documented), then gets its CPU job back.
+        (setup,) = self.setup_jobs()
+        setup["status"] = "failed"
+        again = self.client(gpu_enabled=True).run(cmd, packages=self.PKGS, idempotency_key="K-A")
+        self.assertEqual((again.replayed, again.id), (True, first.id))
+        self.assertEqual(len(self.setup_jobs()), 2)
+        self.assertEqual(self.setup_posts()[-1], setup_idempotency_key(setup["body"], 2))
 
     def test_refusals_until_credit_is_added_never_run_out_of_setup_keys(self):
         # Node's exhaust B: the GPU job is refused (402) six times, then taken.
@@ -515,7 +602,7 @@ class SetupJobs(Coordinator):
 
                 def odd(h, body, n, raw=raw):
                     if n == 1:
-                        self.st.submit(h.headers.get("Idempotency-Key"), body)
+                        self.st.submit(h.headers.get("Idempotency-Key"), body, h.raw_body)
                         return 201, raw, {}
                     return None
                 self.hook_gpu_post(odd)
@@ -789,7 +876,7 @@ class RunManyStops(Coordinator):
         def post(h, body):
             if h.path.split("?")[0] != "/v1/jobs":
                 return None
-            code, job, hdrs = self.st.submit(h.headers.get("Idempotency-Key"), body)
+            code, job, hdrs = self.st.submit(h.headers.get("Idempotency-Key"), body, h.raw_body)
             made[h.headers.get("Idempotency-Key")] = job["id"]
             job["status"] = "running"
             return code, job, hdrs

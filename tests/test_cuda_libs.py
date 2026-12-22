@@ -296,7 +296,8 @@ class Fake(BaseHTTPRequestHandler):
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(n)) if n else {}
+        raw = self.rfile.read(n) if n else b""
+        body = json.loads(raw) if raw else {}
         st = self.state
         if self.path == "/v1/artifacts":
             return self._send(201, {"id": "up-1", "put_url": f"http://127.0.0.1:{self.server.server_port}/put",
@@ -308,6 +309,7 @@ class Fake(BaseHTTPRequestHandler):
             return self._send(202, {})
         with self.lock:
             st.setdefault("posts", []).append(body)
+            st.setdefault("raws", []).append(raw)
             key = self.headers.get("Idempotency-Key")
             st.setdefault("keys", []).append(key)
             refuse = st.get("refuse")
@@ -315,11 +317,13 @@ class Fake(BaseHTTPRequestHandler):
             if got:
                 return self._send(got[0], {"error": got[1]})
             made = st.setdefault("made", {})
-            if key in made:  # a keyed replay: the job made before
-                return self._send(200, {"id": made[key], "status": "queued", "image": body.get("image", "")},
+            if key in made:  # the server hashes the raw bytes: a replay only for the same bytes
+                if made[key][0] != raw:
+                    return self._send(422, {"error": {"code": "idempotency_key_reused", "message": "reused"}})
+                return self._send(200, {"id": made[key][1], "status": "queued", "image": body.get("image", "")},
                                   {"Idempotent-Replayed": "true"})
             jid = f"j{len(st['posts'])}"
-            made[key] = jid
+            made[key] = (raw, jid)
         self._send(201, {"id": jid, "status": "queued", "image": body.get("image", "")})
 
 
@@ -398,17 +402,22 @@ class Run(unittest.TestCase):
         self.assertNotIn("after", gpu2)
         self.assertEqual(gpu2["inputs"], gpu["inputs"])
         self.assertEqual(Fake.state["ranges"], ["bytes=0-0", "bytes=0-0"])
-        # Listed but never written (its job failed): set up again.
+        # Listed but never written: set up again. The setup job "succeeded" (as
+        # this fake reads it) but its packages are gone, so it is dead: :2.
         Fake.state["posts"] = []
+        Fake.state["keys"] = []
         Fake.state["artifacts"][setup["outputs"][0]["artifact"]] = 404
         self.c.run("python v.py", gpu=True, packages=["onnxruntime"], sources={"v.py": "import cupy\n"})
-        self.assertEqual(len(self.posts()), 2)
+        self.assertEqual(len(self.posts()), 3)
+        self.assertEqual(Fake.state["keys"][1], Fake.state["keys"][0] + ":2")
 
     def test_setup_job_key_comes_from_its_package_set(self):
+        Fake.state["status"] = {"j1": "running"}
         job = self.c.run("python a.py", gpu=True, packages=["cupy"], idempotency_key="order-1")
         setup = self.posts()[0]
-        want = "pgr-setup:" + hashlib.sha256(json.dumps(setup, sort_keys=True, separators=(",", ":"),
-                                                        ensure_ascii=False).encode()).hexdigest()
+        canon = json.dumps(setup, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+        want = "pgr-setup:" + hashlib.sha256(canon).hexdigest()
+        self.assertEqual(Fake.state["raws"][0], canon)  # posted as the exact bytes its key is hashed from
         self.assertEqual(Fake.state["keys"], [want, "order-1"])
         self.assertEqual(gpu_setup_key(setup), want)
         self.assertEqual((gpu_setup_key(setup, 2), gpu_setup_key(setup, 3)), (want + ":2", want + ":3"))
@@ -483,7 +492,7 @@ class Run(unittest.TestCase):
             self.c.run("./bench", runtime="cuda", packages=["cupy"])
 
     def test_gpu_enabled_with_packages_tries_the_gpu(self):
-        Fake.state["gpu"] = True
+        Fake.state.update(gpu=True, status={"j1": "running"})
         job = self.c.run("python a.py", gpu_enabled=True, packages=["cupy"])
         setup, gpu = self.posts()
         self.assertEqual((gpu["class"], job.fallback, job.setup_job), ("gpu.s", "", "j1"))

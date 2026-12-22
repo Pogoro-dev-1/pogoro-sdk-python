@@ -357,6 +357,8 @@ class Compatibility(unittest.TestCase):
     def test_seed_listing_pins_a_published_release(self):
         # The listing is regenerated from PyPI by the release script after a version
         # is published, so it may trail this checkout by one release, never lead it.
+        if not (ROOT / "marketplace").is_dir():
+            self.skipTest("the sdist does not carry the marketplace listing")
         req = (ROOT / "marketplace" / "requirements.txt").read_text()
         lines = [l for l in req.splitlines() if l and not l.startswith("#")]
         self.assertEqual(len(lines), 1)

@@ -5,6 +5,8 @@ recursive-include tests *.py *.json *.b64
 recursive-include tests/fixtures *
 recursive-include examples *.py
 recursive-include docs *.md
-recursive-include marketplace *
 recursive-include scripts *.py
+# The marketplace pins are written after the sdist is built, so a copy in it
+# would always be stale.
+prune marketplace
 global-exclude __pycache__ *.py[cod] .DS_Store

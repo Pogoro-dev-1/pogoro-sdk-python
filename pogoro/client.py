@@ -421,16 +421,20 @@ class Client:
     def _exchange(self, method: str, path: str, body: Optional[Dict[str, Any]] = None,
                   query: Optional[Dict[str, Any]] = None,
                   idempotency_key: str = "", timeout: Optional[float] = None,
-                  deadline: Optional[float] = None, retry: bool = False) -> Tuple[Any, Any]:
+                  deadline: Optional[float] = None, retry: bool = False,
+                  raw: Optional[bytes] = None) -> Tuple[Any, Any]:
         """(decoded body, response headers). A request with `idempotency_key` is
         retried like a GET, since a repeat cannot make a second job.
 
         With `deadline` (time.monotonic()), no try starts or waits past it.
-        `retry=True` retries a request that is safe to repeat (a cancel) like a GET."""
+        `retry=True` retries a request that is safe to repeat (a cancel) like a GET.
+        `raw`, when given, is sent as the body's bytes (a setup job's canonical
+        JSON); else `body` is sent as json.dumps makes it, byte for byte as in
+        0.5.0, since the server hashes the raw bytes for an idempotency key."""
         url = self.base_url + "/v1" + path
         if query:
             url += "?" + urllib.parse.urlencode(query)
-        data = json.dumps(body).encode() if body is not None else None
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
         req = urllib.request.Request(url, data=data, method=method)
         # Unredirected: never copied onto a request to another address.
         req.add_unredirected_header("Authorization", "Bearer " + self._token)
@@ -696,7 +700,7 @@ class Client:
         return t
 
     def _submit(self, body: Dict[str, Any], setup_job: str = "", *, key: str = "", fallback: str = "",
-                relay: Optional["_relay.Transfer"] = None, recover: bool = True) -> Job:
+                relay: Optional["_relay.Transfer"] = None, recover: bool = True, canonical: bool = False) -> Job:
         """POST /v1/jobs. `setup_job` is the package setup job the body waits
         for (never cancelled, whatever happens to this submit).
 
@@ -712,11 +716,12 @@ class Client:
             except _relay.RelayError as e:
                 raise PogoroError(0, "relay", str(e)) from None
         try:
-            data, headers = self._exchange("POST", "/jobs", body, idempotency_key=key)
+            data, headers = self._exchange("POST", "/jobs", body, idempotency_key=key,
+                                           raw=canonical_json(body) if canonical else None)
         except IdempotencyKeyReused:
             got = None
             if recover and keyed and not setup_job and body.get("class") in GPU_CLASSES:
-                got = self._setups.recover(self, key, body)
+                got = self._setups.recover(self, key, relay)
             if got is None:
                 raise
             data, headers, setup_job = got
@@ -797,12 +802,19 @@ class Client:
             raise ValueError("the cuda runtime has no Python, so it cannot take packages ("
                              + ", ".join(ps.packages) + "); use runtime='pytorch' or your own image")
         project = str(body.get("project_id") or self.default_project_id())
-        setup = self._setups.setup_for(self, ps, project, key)
+        setup = self._setups.setup_for(self, ps, project)
+        if not setup and key:
+            self._setups.remember(key, ps, project, body)
         return _gpu_setup.add_packages(body, ps, project, setup or None), setup
 
     def _artifacts_ready(self, project_id: str, names: Sequence[str]) -> bool:
         """Whether every named artifact exists in the project and its file was
-        written (a job's output is listed from the moment the job starts)."""
+        written (a job's output is listed from the moment the job starts).
+
+        Only a definite answer says no: a name missing from the listing, or a
+        403 or 404 for its file. A passing failure (5xx, 429, a dropped
+        connection, a timeout) is retried and then raised, never read as "not
+        stored" (that would send a body that differs from an earlier try's)."""
         found: Dict[str, str] = {}
         wanted = set(names)
         for a in self.list_artifacts(project_id=project_id):
@@ -813,15 +825,36 @@ class Client:
             return False
         for n in names:
             try:
-                url = self._request("GET", f"/artifacts/{_q(found[n])}/get")["url"]
-                req = urllib.request.Request(url, method="GET", headers={"Range": "bytes=0-0"})
-                self._raw(req, max_bytes=1 << 16)
+                got = self._request("GET", f"/artifacts/{_q(found[n])}/get")
             except PogoroError as e:
-                if e.status != 416:  # 416: an empty file, which exists
+                if e.status in (403, 404):
                     return False
-            except (KeyError, TypeError):
+                raise
+            url = got.get("url") if isinstance(got, dict) else None
+            if not isinstance(url, str):
+                raise PogoroError(200, "invalid_response", "the server's artifact download answer has no url")
+            if not self._file_written(url):
                 return False
         return True
+
+    def _file_written(self, url: str) -> bool:
+        """Whether a presigned file exists: its first byte is read (416: an empty
+        file, which exists). 403 or 404: it does not. A passing failure is
+        retried like a read, then raised."""
+        attempt = 0
+        while True:
+            try:
+                self._raw(urllib.request.Request(url, method="GET", headers={"Range": "bytes=0-0"}), max_bytes=1 << 16)
+                return True
+            except PogoroError as e:
+                if e.status == 416:
+                    return True
+                if e.status in (403, 404):
+                    return False
+                if not _transient(e) or attempt >= self.max_retries:
+                    raise
+            self._sleep(min(self.retry_max, self.retry_base * (2 ** min(attempt, 30))))
+            attempt += 1
 
     def _setup_output(self, job: Job, result: Result) -> Result:
         """A failed GPU job whose setup job failed: the setup job's output first,
@@ -1904,10 +1937,11 @@ def setup_idempotency_key(setup_body: Mapping[str, Any], n: int = 1) -> str:
         ("" if n <= 1 else f":{n}")
 
 
-def _setup_alive(client: "Client", job: Job) -> bool:
+def _setup_alive(client: "Client", job: Job, stored: Optional[Callable[[], bool]] = None) -> bool:
     """Whether a setup job can still give its packages: queued, running or
     succeeded. Failed, cancelled (or another end without success) and 404 are
-    not. A replay is read again for its status; a read that keeps failing is
+    not, nor (with `stored`) one that succeeded but whose packages are gone.
+    A replay is read again for its status; a read that keeps failing is
     raised, not guessed."""
     if job.replayed:
         try:
@@ -1916,7 +1950,9 @@ def _setup_alive(client: "Client", job: Job) -> bool:
             if e.status == 404:
                 return False
             raise
-    return not (job.done and not job.succeeded)
+    if job.done and not job.succeeded:
+        return False
+    return not (job.succeeded and stored is not None and not stored())
 
 
 class _Setups:
@@ -1931,18 +1967,20 @@ class _Setups:
         self.lock = threading.Lock()
         self.inflight: Dict[str, "concurrent.futures.Future[Optional[str]]"] = {}
         # Caller keys whose GPU body was built without a setup job (its packages
-        # were stored): what the reused-key resend needs (see recover).
-        self.ready: "OrderedDict[str, Tuple[_gpu_setup.PackageSet, str]]" = OrderedDict()
+        # were stored): the package set, project and body before its packages,
+        # what the reused-key resend needs (see recover).
+        self.ready: "OrderedDict[str, Tuple[_gpu_setup.PackageSet, str, Dict[str, Any]]]" = OrderedDict()
 
-    def setup_for(self, client: "Client", ps: "_gpu_setup.PackageSet", project: str, key: str) -> str:
+    def remember(self, key: str, ps: "_gpu_setup.PackageSet", project: str, body: Dict[str, Any]) -> None:
+        with self.lock:
+            self.ready[key] = (ps, project, dict(body))
+            self.ready.move_to_end(key)
+            while len(self.ready) > self.MAX_KEYS:
+                self.ready.popitem(last=False)
+
+    def setup_for(self, client: "Client", ps: "_gpu_setup.PackageSet", project: str) -> str:
         """The setup job id the GPU job waits for, or "" when its packages are stored."""
         if client._artifacts_ready(project, ps.artifacts):
-            if key:
-                with self.lock:
-                    self.ready[key] = (ps, project)
-                    self.ready.move_to_end(key)
-                    while len(self.ready) > self.MAX_KEYS:
-                        self.ready.popitem(last=False)
             return ""
         body = _gpu_setup.setup_job(ps, project)
         name = setup_idempotency_key(body)
@@ -1958,7 +1996,7 @@ class _Setups:
                     return got
                 continue  # that lookup failed: make our own
             try:
-                setup = self._find(client, body)
+                setup = self._find(client, ps, project, body)
             except BaseException:
                 with self.lock:
                     self.inflight.pop(name, None)
@@ -1970,40 +2008,57 @@ class _Setups:
             return setup
 
     @staticmethod
-    def _find(client: "Client", body: Dict[str, Any]) -> str:
+    def _find(client: "Client", ps: "_gpu_setup.PackageSet", project: str, body: Dict[str, Any]) -> str:
         last = ""
         for n in range(1, MAX_SETUP_TRIES + 1):
-            # A 5xx or connection error is retried with the same key and body.
-            job = client._submit(body, key=setup_idempotency_key(body, n))
-            if _setup_alive(client, job):
+            # Sent as the exact bytes its key is hashed from, so the Node, Rust and
+            # Python SDKs share one setup job. A 5xx or connection error is retried
+            # with the same key and body.
+            job = client._submit(body, key=setup_idempotency_key(body, n), canonical=True)
+            # One that succeeded but whose packages are gone (deleted, expired) is dead too.
+            if _setup_alive(client, job, lambda: client._artifacts_ready(project, ps.artifacts)):
                 return job.id
             last = job.id
-        raise PogoroError(0, "setup_failed", f"the package setup job failed {MAX_SETUP_TRIES} times (the last "
-                          f"was {last}); see its logs, then retry later", {"job_id": last})
+        raise PogoroError(0, "setup_failed", f"the package setup job for these packages failed or lost its output "
+                          f"{MAX_SETUP_TRIES} times (the last was {last}; see its logs). Change the package set to "
+                          "try again now, or retry after the idempotency window (24 hours), when these setup "
+                          "keys expire.", {"job_id": last})
 
     def has_ready(self, key: str) -> bool:
         with self.lock:
             return key in self.ready
 
-    def recover(self, client: "Client", key: str, body: Dict[str, Any]) -> Optional[Tuple[Any, Any, str]]:
+    def recover(self, client: "Client", key: str,
+                relay: Optional["_relay.Transfer"] = None) -> Optional[Tuple[Any, Any, str]]:
         """A GPU submit sent without a setup job (its packages are stored) was
         answered `idempotency_key_reused`: an earlier submit with this key may
         have waited for the setup job of these packages. Send the body that
-        waited for it (a succeeded one included), which replays that submit.
-        Returns (data, headers, setup id), or None when no earlier setup job
-        explains it or that body is reused too."""
+        waited for it (a succeeded one included), built the same way and so
+        the same bytes, which replays that submit. Returns (data, headers,
+        setup id), or None when no earlier setup job explains it or that body
+        is reused too.
+
+        Finding the setup job takes a POST of its key: when none was made, that
+        makes one (at most one per package set per idempotency window), which
+        is left to run like any setup job."""
         with self.lock:
             got = self.ready.get(key)
         if got is None:
             return None
-        setup_body = _gpu_setup.setup_job(*got)
+        ps, project, pre = got
+        setup_body = _gpu_setup.setup_job(ps, project)
         for n in range(1, MAX_SETUP_TRIES + 1):
-            job = client._submit(setup_body, key=setup_idempotency_key(setup_body, n))
+            job = client._submit(setup_body, key=setup_idempotency_key(setup_body, n), canonical=True)
             if not job.replayed:
                 return None  # there was none (the one just sent is not cancelled either)
             if not _setup_alive(client, job):
                 continue  # the earlier submit would have waited for the next one
-            waited = dict(body, after=list(body.get("after") or []) + [job.id])
+            waited = _gpu_setup.add_packages(pre, ps, project, job.id)
+            if relay is not None:
+                try:
+                    waited = relay.attach(client, waited)
+                except _relay.RelayError:
+                    return None
             try:
                 data, headers = client._exchange("POST", "/jobs", waited, idempotency_key=key)
             except IdempotencyKeyReused:
