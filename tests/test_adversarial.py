@@ -553,6 +553,128 @@ class SetupJobs(Coordinator):
                     self.run_gpu("K")
                 self.assertEqual(self.cancels(), [])
 
+    def test_an_error_on_the_setup_lookup_is_raised_not_read_as_none(self):
+        # Node final review (a): the reused-key resend's POST of the setup key.
+        self.st.submit("taken", {"image": "other", "command": ["x"]})
+        answers = {
+            "key_limit_reached": (429, {"error": {"code": "key_limit_reached", "message": "jobs at once"}}, {}),
+            "rate_limited": (429, {"error": {"code": "rate_limited", "message": "slow down"}}, {}),
+            "request_timeout": (408, {"error": {"code": "request_timeout", "message": "slow body"}}, {}),
+        }
+        for code, answer in answers.items():
+            with self.subTest(code=code):
+                tries = {"n": 0}
+
+                def post(h, body, answer=answer):
+                    if str(h.headers.get("Idempotency-Key") or "").startswith("pgr-setup:"):
+                        tries["n"] += 1
+                        return answer
+                    return None
+                self.st.hooks[("POST", "/v1/jobs")] = post
+                with mock.patch.object(C.Client, "_artifacts_ready", return_value=True):
+                    with self.assertRaises(PogoroError) as cm:
+                        self.run_gpu("taken", max_retries=2, sleep=lambda s: None)
+                self.assertNotIsInstance(cm.exception, IdempotencyKeyReused)
+                self.assertEqual(cm.exception.code, code)
+                # A passing 429 is retried first; a key limit or 408 is raised at once.
+                self.assertEqual(tries["n"], 3 if code == "rate_limited" else 1)
+        self.assertEqual(self.setup_jobs(), [])
+
+    def test_a_redelivery_after_the_packages_were_gone_resends_without_the_setup_job(self):
+        # Node final review (b): the first submit was built with the packages
+        # stored; they are gone now, so this body waits for a setup job.
+        with mock.patch.object(C.Client, "_artifacts_ready", return_value=True):
+            first = self.run_gpu("M1")
+        self.assertEqual(first.setup_job, "")
+        again = self.run_gpu("M1")
+        self.assertEqual((again.replayed, again.id, again.setup_job), (True, first.id, ""))
+        self.assertNotIn("after", self.st.jobs[first.id]["body"])
+        # Only the setup job of this try was made; the resend made nothing.
+        self.assertEqual(len(self.st.jobs), 2)
+        self.assertEqual(len(self.setup_jobs()), 1)
+        # A key held by another job: the resend is refused too, and raised.
+        self.st.submit("M2", {"image": "other", "command": ["x"]})
+        with self.assertRaises(IdempotencyKeyReused):
+            self.run_gpu("M2")
+        self.assertEqual(len(self.st.jobs), 3)
+        self.assertEqual(self.cancels(), [])
+
+    def test_a_cpu_fallback_record_is_replayed_before_any_setup_lookup(self):
+        # Node final review (c): a key that fell back, its GPU body answered reused.
+        cmd = "python -c 'import torch; torch.zeros(1).cuda()'"
+        self.st.gpu_refuse = True
+        with mock.patch.object(C.Client, "_artifacts_ready", return_value=True):
+            first = self.client(gpu_enabled=True).run(cmd, packages=self.PKGS, idempotency_key="K-C")
+            self.assertTrue(first.fallback)
+            self.st.gpu_refuse = False
+            self.st.seen.clear()
+            again = self.client(gpu_enabled=True).run(cmd, packages=self.PKGS, idempotency_key="K-C")
+        self.assertEqual((again.replayed, again.id), (True, first.id))
+        self.assertEqual(self.setup_posts(), [])  # no discovery POST, so no setup job
+        self.assertEqual(self.setup_jobs(), [])
+        # The packages are gone since: the GPU body (now waiting for a setup job)
+        # is reused, and the CPU replay comes before the resend without it.
+        self.st.seen.clear()
+        again = self.client(gpu_enabled=True).run(cmd, packages=self.PKGS, idempotency_key="K-C")
+        self.assertEqual((again.replayed, again.id), (True, first.id))
+        posts = [x["body"].get("class", "cpu") for x in self.st.seen if x["m"] == "POST" and x["key"] == "K-C"]
+        self.assertEqual(posts, ["gpu.s", "cpu"])
+
+    def test_waiters_on_a_failed_lookup_get_its_error(self):
+        # Node final review (d): one lookup, not one per waiting call.
+        calls, gate = {"n": 0}, threading.Event()
+
+        def find(client, ps, project, body):
+            calls["n"] += 1
+            gate.wait(5)
+            raise PogoroError(503, "unavailable", "setup lookup failed")
+        c = self.client()
+        errors = []
+
+        def one():
+            try:
+                self.run_gpu(None, client=c)
+            except PogoroError as e:
+                errors.append(e.code)
+        with mock.patch.object(C._Setups, "_find", staticmethod(find)):
+            threads = [threading.Thread(target=one) for _ in range(6)]
+            for t in threads:
+                t.start()
+            time.sleep(0.5)  # every call is waiting on the one lookup
+            gate.set()
+            for t in threads:
+                t.join(10)
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(errors, ["unavailable"] * 6)
+        self.assertEqual(c._setups.inflight, {})
+
+    def test_storage_answers_for_a_stored_file(self):
+        # Node final review (e): S3 NoSuchKey (a 403 without list rights) is not
+        # stored; 416 (an empty file) is stored.
+        self.run_gpu("E1")
+        self.store_packages()
+        names = [a["name"] for a in self.st.artifacts]
+        nokey = b"<?xml version='1.0'?><Error><Code>NoSuchKey</Code><Message>x</Message></Error>"
+        for code, body, want in ((403, nokey, False), (404, nokey, False), (416, b"", True), (206, b"x", True)):
+            with self.subTest(code=code):
+                self.st.hooks[("GET", "/store/")] = lambda h, b, code=code, body=body: (code, body, {})
+                self.assertIs(self.client()._artifacts_ready("p1", names), want)
+
+    def test_a_050_cpu_fallback_key_is_replayed_by_the_server(self):
+        # Node final review (f): 0.5.0 sent the CPU fallback under key:cpu (or the
+        # SHA-256 of a long key + ":cpu"); the server answers the key itself,
+        # which has no record, with that job, so nothing new starts.
+        from tests._coordinator import cpu_fallback_key
+        cmd = "python -c 'import torch; torch.zeros(1).cuda()'"
+        for key in ("old-K", "o" * 126):
+            with self.subTest(key=len(key)):
+                _, cpu, _ = self.st.submit(cpu_fallback_key(key), {"image": "python:3.12-slim", "command": ["y"]})
+                n = len(self.st.jobs)
+                again = self.client(gpu_enabled=True).run(cmd, idempotency_key=key)
+                self.assertEqual((again.replayed, again.id), (True, cpu["id"]))
+                self.assertIn("ran on CPUs", again.fallback)
+                self.assertEqual(len(self.st.jobs), n)
+
     def test_redeliveries_after_a_cpu_fallback_create_no_setup_job(self):
         # Node's exhaust A: a key whose GPU submit fell back, redelivered seven times.
         self.st.gpu_refuse = True

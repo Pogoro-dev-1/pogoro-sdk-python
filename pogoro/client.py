@@ -704,10 +704,11 @@ class Client:
         """POST /v1/jobs. `setup_job` is the package setup job the body waits
         for (never cancelled, whatever happens to this submit).
 
-        A GPU body sent with a caller's key and without a setup job (its
-        packages were stored) that is answered `idempotency_key_reused` is sent
-        again as the body that waited for the setup job of its packages (see
-        _Setups.recover), so a redelivery gets its job back."""
+        A keyed GPU body with packages that is answered `idempotency_key_reused`
+        is sent again as the earlier submit with that key may have sent it (see
+        _Setups.recover): waiting for the setup job of its packages when this
+        one did not (the packages were stored since), or not waiting when this
+        one did (they were gone since), so a redelivery gets its job back."""
         keyed = bool(key)
         key = key or new_idempotency_key()
         if relay is not None:
@@ -720,8 +721,8 @@ class Client:
                                            raw=canonical_json(body) if canonical else None)
         except IdempotencyKeyReused:
             got = None
-            if recover and keyed and not setup_job and body.get("class") in GPU_CLASSES:
-                got = self._setups.recover(self, key, relay)
+            if recover and keyed and body.get("class") in GPU_CLASSES:
+                got = self._setups.recover(self, key, relay, setup_job)
             if got is None:
                 raise
             data, headers, setup_job = got
@@ -748,9 +749,16 @@ class Client:
         for is never cancelled (see _Setups)."""
         key = key or new_idempotency_key()
         try:
-            # A reused key is tried as the CPU fallback first; the setup job
-            # recovery (see _submit) runs only when that is reused too.
-            return self._submit(*gpu, key=key, relay=relay, recover=False)
+            # A reused key is tried as the CPU fallback first, so a key that fell
+            # back never makes a setup job; the setup job recovery (see _submit)
+            # runs only when that is reused too.
+            job = self._submit(*gpu, key=key, relay=relay, recover=False)
+            if job.replayed and job.job_class not in GPU_CLASSES:
+                # A CPU job (it has no class) for a GPU body: the coordinator
+                # answers a key with no record of its own with the job stored
+                # under its 0.5.0 fallback key (key:cpu).
+                job = dataclasses.replace(job, fallback="an earlier submit with this idempotency key ran on CPUs")
+            return job
         except PogoroError as e:
             reused = isinstance(e, IdempotencyKeyReused)
             if not (reused or _gpu_refused(e)):
@@ -777,7 +785,7 @@ class Client:
                     relay: Optional["_relay.Transfer"]) -> Job:
         """The GPU body sent again with setup job recovery (see _submit), when
         it can apply; else `e` is raised."""
-        if not gpu[1] and self._setups.has_ready(key):
+        if self._setups.has(key):
             try:
                 return self._submit(*gpu, key=key, relay=relay)
             except IdempotencyKeyReused:
@@ -803,7 +811,7 @@ class Client:
                              + ", ".join(ps.packages) + "); use runtime='pytorch' or your own image")
         project = str(body.get("project_id") or self.default_project_id())
         setup = self._setups.setup_for(self, ps, project)
-        if not setup and key:
+        if key:
             self._setups.remember(key, ps, project, body)
         return _gpu_setup.add_packages(body, ps, project, setup or None), setup
 
@@ -1959,16 +1967,16 @@ class _Setups:
     """A client's GPU package setup lookups. Concurrent calls of one client that
     need the same package set share one lookup while it is in flight (then each
     later call asks again: the setup key replays the same job). A lookup that
-    fails is dropped. Setup jobs are never cancelled."""
+    fails gives its error to the calls waiting on it, and is dropped. Setup
+    jobs are never cancelled."""
 
     MAX_KEYS = 4096
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.inflight: Dict[str, "concurrent.futures.Future[Optional[str]]"] = {}
-        # Caller keys whose GPU body was built without a setup job (its packages
-        # were stored): the package set, project and body before its packages,
-        # what the reused-key resend needs (see recover).
+        # Caller keys of GPU bodies with packages: the package set, project and
+        # body before its packages, what the reused-key resend needs (see recover).
         self.ready: "OrderedDict[str, Tuple[_gpu_setup.PackageSet, str, Dict[str, Any]]]" = OrderedDict()
 
     def remember(self, key: str, ps: "_gpu_setup.PackageSet", project: str, body: Dict[str, Any]) -> None:
@@ -1991,16 +1999,19 @@ class _Setups:
                 if fut is None:
                     fut = self.inflight[name] = concurrent.futures.Future()
             if not lead:
-                got = fut.result()
+                got = fut.result()  # that lookup's error is raised here too
                 if got is not None:
                     return got
-                continue  # that lookup failed: make our own
+                continue  # that lookup was interrupted (Ctrl-C): make our own
             try:
                 setup = self._find(client, ps, project, body)
-            except BaseException:
+            except BaseException as e:
                 with self.lock:
                     self.inflight.pop(name, None)
-                fut.set_result(None)
+                if isinstance(e, Exception):
+                    fut.set_exception(e)
+                else:
+                    fut.set_result(None)
                 raise
             with self.lock:
                 self.inflight.pop(name, None)
@@ -2024,28 +2035,35 @@ class _Setups:
                           "try again now, or retry after the idempotency window (24 hours), when these setup "
                           "keys expire.", {"job_id": last})
 
-    def has_ready(self, key: str) -> bool:
+    def has(self, key: str) -> bool:
         with self.lock:
             return key in self.ready
 
-    def recover(self, client: "Client", key: str,
-                relay: Optional["_relay.Transfer"] = None) -> Optional[Tuple[Any, Any, str]]:
-        """A GPU submit sent without a setup job (its packages are stored) was
-        answered `idempotency_key_reused`: an earlier submit with this key may
-        have waited for the setup job of these packages. Send the body that
-        waited for it (a succeeded one included), built the same way and so
-        the same bytes, which replays that submit. Returns (data, headers,
-        setup id), or None when no earlier setup job explains it or that body
-        is reused too.
+    def recover(self, client: "Client", key: str, relay: Optional["_relay.Transfer"] = None,
+                sent_setup: str = "") -> Optional[Tuple[Any, Any, str]]:
+        """A keyed GPU submit with packages was answered `idempotency_key_reused`:
+        the earlier submit with this key may have been built when the packages
+        were in another state. Send that body, built the same way and so the
+        same bytes, which replays that submit. Returns (data, headers, setup
+        id), or None when nothing explains it or that body is reused too.
 
-        Finding the setup job takes a POST of its key: when none was made, that
-        makes one (at most one per package set per idempotency window), which
-        is left to run like any setup job."""
+        Sent with a setup job (`sent_setup`; the packages were gone): the body
+        without one is sent. The key has a record, so this replays or is
+        refused, and never makes a job.
+
+        Sent without one (the packages are stored): the body that waited for
+        the setup job of these packages (a succeeded one included). Finding
+        that job takes a POST of its key: when none was made, that makes one
+        (at most one per package set per idempotency window), which is left to
+        run like any setup job. Any error but the replay itself (a 429, 408,
+        key limit, failed status read) is raised, never read as "none"."""
         with self.lock:
             got = self.ready.get(key)
         if got is None:
             return None
         ps, project, pre = got
+        if sent_setup:
+            return self._resend(client, key, relay, _gpu_setup.add_packages(pre, ps, project, None), "")
         setup_body = _gpu_setup.setup_job(ps, project)
         for n in range(1, MAX_SETUP_TRIES + 1):
             job = client._submit(setup_body, key=setup_idempotency_key(setup_body, n), canonical=True)
@@ -2053,18 +2071,22 @@ class _Setups:
                 return None  # there was none (the one just sent is not cancelled either)
             if not _setup_alive(client, job):
                 continue  # the earlier submit would have waited for the next one
-            waited = _gpu_setup.add_packages(pre, ps, project, job.id)
-            if relay is not None:
-                try:
-                    waited = relay.attach(client, waited)
-                except _relay.RelayError:
-                    return None
-            try:
-                data, headers = client._exchange("POST", "/jobs", waited, idempotency_key=key)
-            except IdempotencyKeyReused:
-                return None
-            return data, headers, job.id
+            return self._resend(client, key, relay, _gpu_setup.add_packages(pre, ps, project, job.id), job.id)
         return None
+
+    @staticmethod
+    def _resend(client: "Client", key: str, relay: Optional["_relay.Transfer"], body: Dict[str, Any],
+                setup: str) -> Optional[Tuple[Any, Any, str]]:
+        if relay is not None:
+            try:
+                body = relay.attach(client, body)
+            except _relay.RelayError:
+                return None
+        try:
+            data, headers = client._exchange("POST", "/jobs", body, idempotency_key=key)
+        except IdempotencyKeyReused:
+            return None
+        return data, headers, setup
 
 
 def fallback_idempotency_key(key: str) -> str:

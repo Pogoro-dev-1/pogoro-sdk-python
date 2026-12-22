@@ -3,6 +3,7 @@ the same key and the same raw request bytes, 422 idempotency_key_reused for
 other bytes), with hooks to garble, delay or refuse any answer. 127.0.0.1 only.
 
 `State(seq_ids=True)` names jobs j1, j2, ... so request bytes are repeatable."""
+import hashlib
 import json
 import threading
 import time
@@ -34,15 +35,28 @@ class State:
                 if prev != canon:
                     return 422, {"error": {"code": "idempotency_key_reused", "message": "reused"}}, {}
                 return 201, job, {"Idempotent-Replayed": "true"}
+            # As the real server does: a key with no record of its own replays
+            # the job stored under its CPU fallback key (0.5.0 sent the CPU
+            # fallback there), whatever the body.
+            fk = cpu_fallback_key(key)
+            if fk in self.keys:
+                return 201, self.keys[fk][1], {"Idempotent-Replayed": "true"}
             if self.gpu_refuse and body.get("class", "").startswith("gpu"):
                 return 400, {"error": {"code": "bad_request", "message": "no GPU hosts"}}, {}
             self.n += 1
             job = {"id": f"j{self.n}" if self.seq_ids else str(uuid.uuid4()), "status": "queued",
-                   "image": body.get("image", ""),
+                   "image": body.get("image", ""), "class": body.get("class", ""),
                    "command": body.get("command", []), "cost_micros": 0, "body": body}
             self.keys[key] = (canon, job)
             self.jobs[job["id"]] = job
         return 201, job, {}
+
+
+def cpu_fallback_key(key):
+    """The server's api.FallbackIdempotencyKey."""
+    if len(key) + 4 <= 128:
+        return key + ":cpu"
+    return hashlib.sha256(key.encode()).hexdigest() + ":cpu"
 
 
 def make_handler(st):
