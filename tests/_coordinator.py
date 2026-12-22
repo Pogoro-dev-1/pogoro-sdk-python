@@ -20,17 +20,16 @@ class State:
 
     def submit(self, key, body):
         canon = json.dumps(body, sort_keys=True)
-        with self.lock:
+        with self.lock:  # one key at a time, as the real server does
             if key in self.keys:
                 prev, job = self.keys[key]
                 if prev != canon:
                     return 422, {"error": {"code": "idempotency_key_reused", "message": "reused"}}, {}
                 return 201, job, {"Idempotent-Replayed": "true"}
-        if self.gpu_refuse and body.get("class", "").startswith("gpu"):
-            return 400, {"error": {"code": "bad_request", "message": "no GPU hosts"}}, {}
-        job = {"id": str(uuid.uuid4()), "status": "queued", "image": body.get("image", ""),
-               "command": body.get("command", []), "cost_micros": 0, "body": body}
-        with self.lock:
+            if self.gpu_refuse and body.get("class", "").startswith("gpu"):
+                return 400, {"error": {"code": "bad_request", "message": "no GPU hosts"}}, {}
+            job = {"id": str(uuid.uuid4()), "status": "queued", "image": body.get("image", ""),
+                   "command": body.get("command", []), "cost_micros": 0, "body": body}
             self.keys[key] = (canon, job)
             self.jobs[job["id"]] = job
         return 201, job, {}

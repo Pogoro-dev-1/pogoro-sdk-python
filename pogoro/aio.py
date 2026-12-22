@@ -289,9 +289,13 @@ class AsyncClient:
             page = _model(LogPage.from_api, raw, "log page")
             if not page.chunks:
                 return
-            for chunk in page.chunks:
+            fresh = [c for c in page.chunks if c.seq > after_seq]
+            for chunk in fresh:
                 yield chunk
-            after_seq = max(page.next_seq, page.chunks[-1].seq)
+            nxt = max([page.next_seq] + [c.seq for c in fresh])
+            if not fresh or nxt <= after_seq:
+                return  # a server that does not move past after_seq: stop, never loop
+            after_seq = nxt
 
 
 async def run_remote(fn: Callable[..., Any], args: Tuple[Any, ...], kwargs: Dict[str, Any],

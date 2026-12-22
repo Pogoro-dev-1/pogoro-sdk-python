@@ -421,14 +421,12 @@ class Client:
     def _exchange(self, method: str, path: str, body: Optional[Dict[str, Any]] = None,
                   query: Optional[Dict[str, Any]] = None,
                   idempotency_key: str = "", timeout: Optional[float] = None,
-                  deadline: Optional[float] = None, attempts: Optional[List[int]] = None) -> Tuple[Any, Any]:
+                  deadline: Optional[float] = None, retry: bool = False) -> Tuple[Any, Any]:
         """(decoded body, response headers). A request with `idempotency_key` is
         retried like a GET, since a repeat cannot make a second job.
 
         With `deadline` (time.monotonic()), no try starts or waits past it.
-        `attempts`, when given, gets one entry per try: 1, 2, ..., and then 0
-        for each try whose answer was lost or a 5xx (the server may have acted
-        on it), so `0 in attempts` means an earlier try is in doubt."""
+        `retry=True` retries a request that is safe to repeat (a cancel) like a GET."""
         url = self.base_url + "/v1" + path
         if query:
             url += "?" + urllib.parse.urlencode(query)
@@ -442,14 +440,12 @@ class Client:
             req.add_header("Content-Type", "application/json")
         if idempotency_key:
             req.add_header(IDEMPOTENCY_HEADER, idempotency_key)
-        safe = method == "GET" or bool(idempotency_key)
+        safe = method == "GET" or bool(idempotency_key) or retry
         statuses = KEYED_RETRY_STATUSES if idempotency_key else RETRY_STATUSES
         attempt = 0
         limit = self.timeout if timeout is None else _seconds(timeout, "timeout")
         while True:
             retry_after = None
-            if attempts is not None:
-                attempts.append(attempt + 1)
             wait_for = limit
             if deadline is not None:
                 wait_for = min(limit, max(0.05, deadline - time.monotonic()))
@@ -466,14 +462,10 @@ class Client:
                 e.close()
                 retryable = e.code in statuses and (safe or e.code == 429) and err.code not in NO_RETRY_CODES
                 retry_after = _retry_after(e.headers.get("Retry-After"))
-                if attempts is not None and e.code >= 500:
-                    attempts.append(0)
             except _NETWORK_ERRORS as e:
                 if _tls_refused(e):
                     # A certificate that does not verify is not passing: never retried or waited out.
                     raise PogoroError(0, "tls", f"the server's TLS certificate did not verify: {e}") from None
-                if attempts is not None:
-                    attempts.append(0)
                 if not safe:
                     raise PogoroError(0, "connection", str(e) or type(e).__name__) from None
                 err, retryable = PogoroError(0, "connection", str(e) or type(e).__name__), True
@@ -704,53 +696,30 @@ class Client:
         return t
 
     def _submit(self, body: Dict[str, Any], setup_job: str = "", *, key: str = "", fallback: str = "",
-                relay: Optional["_relay.Transfer"] = None, attempts: Optional[List[int]] = None,
-                recover: bool = True) -> Job:
-        """POST /v1/jobs. A job that waits for `setup_job` tells the client's
-        setup bookkeeping whether it was sent (the setup job is then needed) or
-        definitely refused (the setup job may be cancelled, see _Setups); after
-        a lost or garbled answer the job may be stored, so nothing is cancelled.
+                relay: Optional["_relay.Transfer"] = None, recover: bool = True) -> Job:
+        """POST /v1/jobs. `setup_job` is the package setup job the body waits
+        for (never cancelled, whatever happens to this submit).
 
-        A GPU body sent without a setup job (its packages were stored) that is
-        answered `idempotency_key_reused` is sent again as the body that waited
-        for the setup job an earlier submit with this key made (see
+        A GPU body sent with a caller's key and without a setup job (its
+        packages were stored) that is answered `idempotency_key_reused` is sent
+        again as the body that waited for the setup job of its packages (see
         _Setups.recover), so a redelivery gets its job back."""
         keyed = bool(key)
         key = key or new_idempotency_key()
-        recovered = False
-        tries: List[int] = [] if attempts is None else attempts
-        try:
-            if relay is not None:
-                try:
-                    body = relay.attach(self, body)
-                except _relay.RelayError as e:
-                    raise PogoroError(0, "relay", str(e)) from None
+        if relay is not None:
             try:
-                data, headers = self._exchange("POST", "/jobs", body, idempotency_key=key, attempts=tries)
-            except IdempotencyKeyReused:
-                got = None
-                if recover and keyed and not setup_job and body.get("class") in GPU_CLASSES:
-                    got = self._setups.recover(self, key, body)
-                if got is None:
-                    raise
-                data, headers, setup_job = got
-                recovered = True
-        except BaseException as e:
-            if setup_job and not recovered:
-                # The job may be stored when an answer was lost or garbled, on
-                # any try, or the call was interrupted: its setup job is then
-                # kept for good (as if used), and a later definite refusal
-                # under this key cannot cancel it either.
-                maybe = 0 in tries or not isinstance(e, PogoroError) or \
-                    e.code in ("connection", "invalid_response", "response_too_large", "unknown")
-                # A reused key holds some other stored job, which may wait for a
-                # setup job this client only took over from a replay: only one
-                # it surely made itself is cancelled then.
-                self._setups.release(self, setup_job, used=maybe, give_up=_refused(e) and not maybe,
-                                     sure_only=isinstance(e, IdempotencyKeyReused))
-            raise
-        if setup_job and not recovered:
-            self._setups.release(self, setup_job, used=True, give_up=False)
+                body = relay.attach(self, body)
+            except _relay.RelayError as e:
+                raise PogoroError(0, "relay", str(e)) from None
+        try:
+            data, headers = self._exchange("POST", "/jobs", body, idempotency_key=key)
+        except IdempotencyKeyReused:
+            got = None
+            if recover and keyed and not setup_job and body.get("class") in GPU_CLASSES:
+                got = self._setups.recover(self, key, body)
+            if got is None:
+                raise
+            data, headers, setup_job = got
         job = _job(data)
         replayed = str((headers or {}).get(REPLAYED_HEADER) or "").strip().lower() == "true"
         if fallback or replayed or setup_job:
@@ -770,8 +739,8 @@ class Client:
         `idempotency_key_reused`, an earlier submit with this key (one that fell
         back) stored the CPU body: sending it again returns that job. When the
         CPU body is refused as reused too, the key belongs to some other job,
-        and the GPU submit's error is raised. The setup job, if this call made
-        it and nothing else waits for it, is cancelled (see _Setups)."""
+        and the GPU submit's error is raised. A setup job the GPU body waits
+        for is never cancelled (see _Setups)."""
         key = key or new_idempotency_key()
         try:
             # A reused key is tried as the CPU fallback first; the setup job
@@ -817,12 +786,10 @@ class Client:
         that installs them ("" when they were installed before, or none are
         needed). See pogoro.gpu_setup.
 
-        `key` is the GPU job's idempotency key. The setup job is sent with
-        `<key>:setup`, so a submit sent again (after a dropped answer, or a key
-        limit in run_many) gets the same setup job back, and the choice made
-        for a key is kept, so the same key always sends the same body. Jobs of
-        one client that need the same packages while their setup job runs
-        share it."""
+        The setup job's key comes from its package set (`pgr-setup:<sha256>`),
+        so every call with the same packages, and every retry or redelivery of
+        `key` (the GPU job's idempotency key), gets the same setup job and
+        sends the same body. The SDK never cancels a setup job."""
         ps = _gpu_setup.package_set(body["image"], packages, libs, known_image=image is None, arch=body.get("arch"))
         if ps is None:
             return body, ""
@@ -959,9 +926,13 @@ class Client:
             except PogoroError:
                 pass
 
+        drain_by = time.monotonic() + _seconds(timeout, "timeout")
+
         def _drain() -> None:
             nonlocal seq
             for chunk in self.logs(job_id, after_seq=seq):
+                if time.monotonic() > drain_by + 5:
+                    return  # logs are best effort: never past the deadline
                 seq = max(seq, chunk.seq)
                 if on_log is not None:
                     on_log(chunk.text)
@@ -1070,7 +1041,9 @@ class Client:
         return _job(self._exchange("GET", f"/jobs/{_q(job_id)}", deadline=deadline)[0])
 
     def cancel(self, job_id: str) -> None:
-        self._request("POST", f"/jobs/{_q(job_id)}/cancel")
+        """Cancel a job. Cancelling is safe to repeat, so a passing failure (a
+        dropped connection, a 5xx) is retried like a read."""
+        self._exchange("POST", f"/jobs/{_q(job_id)}/cancel", retry=True)
 
     def list(self, *, limit: int = 50) -> List[Job]:
         """The newest `limit` jobs. The API has no cursor for /jobs."""
@@ -1133,9 +1106,13 @@ class Client:
             page = _model(LogPage.from_api, self._request("GET", f"/jobs/{_q(job_id)}/logs", query=query), "log page")
             if not page.chunks:
                 return
-            for chunk in page.chunks:
+            fresh = [c for c in page.chunks if c.seq > after_seq]
+            for chunk in fresh:
                 yield chunk
-            after_seq = max(page.next_seq, page.chunks[-1].seq)
+            nxt = max([page.next_seq] + [c.seq for c in fresh])
+            if not fresh or nxt <= after_seq:
+                return  # a server that does not move past after_seq: stop, never loop
+            after_seq = nxt
 
     def output(self, job_id: str) -> str:
         """Every stored log line of a job, as one string."""
@@ -1530,7 +1507,10 @@ class _Many:
         self.lock = threading.Lock()
         self.outcomes: "queue.Queue[Any]" = queue.Queue()
         self.spent = 0
-        self.stop: Optional[BaseException] = None
+        self.stop: Optional[BaseException] = None  # the first error: raised to the caller
+        # Set by anything that cancels the running jobs (the deadline, the budget,
+        # an interrupt, close()), even when another item's error stopped the batch first.
+        self.halt = False
         self.live: Dict[str, bool] = {}
         self.pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
 
@@ -1568,6 +1548,7 @@ class _Many:
         with self.lock:
             if self.stop is None:
                 self.stop = _Closed()
+            self.halt = True
             ids = list(self.live)
         for job_id in ids:
             self.client._cancel_quietly(job_id)
@@ -1615,7 +1596,7 @@ class _Many:
                 delay = min(delay * 2, 30.0)
         with self.lock:
             self.live[job.id] = True
-            stopping = self.stop is not None and _cancels_all(self.stop)
+            stopping = self.halt
         try:
             if stopping:  # stopped (deadline, budget, interrupt) while this one was being submitted
                 client._cancel_quietly(job.id)
@@ -1631,8 +1612,10 @@ class _Many:
             self.on_done(i, r)
         with self.lock:
             self.spent += r.cost_micros
-            if self.limit is not None and self.spent > self.limit and self.stop is None:
-                self.stop = BudgetExceeded(r.job, self.limit)
+            if self.limit is not None and self.spent > self.limit:
+                self.halt = True
+                if self.stop is None:
+                    self.stop = BudgetExceeded(r.job, self.limit)
         return r
 
     def _guarded(self, i: int) -> None:
@@ -1646,12 +1629,14 @@ class _Many:
                 with self.lock:
                     if self.stop is None:
                         self.stop = e
+                    if _cancels_all(e):
+                        self.halt = True
         finally:
             # Only the deadline, the budget or an interrupt cancels the jobs still
             # running; another item's error (a refused submit, a 404) only
             # stops new submits, and the running ones finish.
             with self.lock:
-                ids = list(self.live) if self.stop is not None and _cancels_all(self.stop) else []
+                ids = list(self.live) if self.halt else []
             for job_id in ids:
                 self.client._cancel_quietly(job_id)
             self.outcomes.put((i, value))
@@ -1880,216 +1865,149 @@ def new_idempotency_key() -> str:
     return uuid.uuid4().hex
 
 
-_RESERVED_KEY_RE = re.compile(r":(setup(:[0-9]+)?|cpu)\Z")
+_RESERVED_KEY_RE = re.compile(r"\Apgr-setup:|:cpu\Z")
 
 
 def check_idempotency_key(key: str) -> str:
     """`key` if it is 1 to 128 characters of A-Z a-z 0-9 _ . : -, else
-    ValueError. Keys ending in `:setup`, `:setup:N` or `:cpu` are reserved for
-    the keys the SDK derives (a GPU job's setup job, the old CPU fallback), so
-    a caller's key can never collide with them."""
+    ValueError. Keys starting with `pgr-setup:` (setup jobs) or ending in
+    `:cpu` (the old CPU fallback) are reserved for keys the SDK makes, so a
+    caller's key can never collide with them."""
     if not isinstance(key, str) or not _KEY_RE.match(key):
         raise ValueError("idempotency_key must be 1 to 128 characters of A-Z a-z 0-9 _ . : -")
     if _RESERVED_KEY_RE.search(key):
-        raise ValueError("idempotency_key may not end in :setup, :setup:N or :cpu (reserved for keys the SDK derives)")
+        raise ValueError("idempotency_key may not start with pgr-setup: or end in :cpu (reserved for keys the SDK makes)")
     return key
 
 
-def setup_idempotency_key(key: str, n: int = 1) -> str:
-    """The key of the setup job of a GPU job sent with `key`: `<key>:setup`,
-    then `<key>:setup:2`, `:3`... for a setup job sent again after one failed;
-    hashed down when that would pass 128 characters."""
-    suffix = ":setup" if n <= 1 else f":setup:{n}"
-    if len(key) + len(suffix) <= 128:
-        return key + suffix
-    return hashlib.sha256(key.encode()).hexdigest() + suffix
+# Setup jobs (the same design in all three SDKs). The SDK never cancels a
+# setup job: cancelling one that a stored GPU job waits on would strand that
+# job, while an extra setup job costs at most about an hour of 2-CPU time and
+# leaves the package cache that the next call reuses.
+SETUP_KEY_PREFIX = "pgr-setup:"
+# pgr-setup:<sha256>, then :2 and :3 when the one before failed or was cancelled.
+MAX_SETUP_TRIES = 3
 
 
-def _refused(e: BaseException) -> bool:
-    """Whether a submit was definitely refused: the coordinator answered with
-    a 4xx error envelope (so it stored nothing), other than a 429, which is
-    tried again later. Anything else (a lost or garbled answer, an interrupt)
-    may have stored the job."""
-    if not isinstance(e, PogoroError) or isinstance(e, KeyLimitExceeded):
-        return False
-    return 400 <= e.status < 500 and e.status != 429 and e.code not in (
-        "unknown", "invalid_response", "response_too_large", "connection")
+def canonical_json(value: Any) -> bytes:
+    """The canonical JSON the three SDKs hash: sorted keys, no whitespace, UTF-8."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=False).encode("utf-8")
 
 
-# A setup job sent again after this many failed ones is not tried further.
-MAX_SETUP_TRIES = 8
+def setup_idempotency_key(setup_body: Mapping[str, Any], n: int = 1) -> str:
+    """The idempotency key of a setup job: `pgr-setup:` and the SHA-256 of its
+    canonical body, then `:2`, `:3` for the next tries. It depends only on the
+    package set and project, so every call, item, retry, redelivery and process
+    with the same packages replays the same setup job."""
+    return SETUP_KEY_PREFIX + hashlib.sha256(canonical_json(dict(setup_body))).hexdigest() + \
+        ("" if n <= 1 else f":{n}")
 
 
-class _SetupJob:
-    def __init__(self, job_id: str, created: bool, sure: bool = False):
-        # created: this client made it (a replay of our own lost first answer
-        # counts); sure: it made it beyond doubt (no replay at all).
-        self.id, self.created, self.sure = job_id, created, sure
-        self.waiting = 0   # submits that will wait for it, not sent yet
-        self.used = False  # a job that waits for it was sent
-
-
-def _gone(client: "Client", job_id: str) -> bool:
-    """Whether a setup job can no longer give its packages: failed, cancelled,
-    lost or unknown (404). One whose status cannot be read is not gone."""
-    try:
-        job = client.get(job_id)
-    except PogoroError as e:
-        return e.status == 404
-    return job.done and not job.succeeded
+def _setup_alive(client: "Client", job: Job) -> bool:
+    """Whether a setup job can still give its packages: queued, running or
+    succeeded. Failed, cancelled (or another end without success) and 404 are
+    not. A replay is read again for its status; a read that keeps failing is
+    raised, not guessed."""
+    if job.replayed:
+        try:
+            job = client.get(job.id)
+        except PogoroError as e:
+            if e.status == 404:
+                return False
+            raise
+    return not (job.done and not job.succeeded)
 
 
 class _Setups:
-    """A client's GPU package setup jobs.
-
-    One setup job per package set, shared by every job of the client that
-    needs those packages while it runs (then its stored packages are used, or,
-    when it failed, a new setup job is sent); a caller holds it from the
-    moment it looks it up. The choice made for each submit key is kept (for a
-    bounded number of keys), so the same key sends the same body, but a key is
-    never left bound to a setup job that failed or was cancelled.
-
-    A setup job is cancelled only when this client created it (not a keyed
-    replay of an earlier one), no job that waits for it was sent, nobody else
-    holds it, and the last submit that would have used it was definitely
-    refused (a 4xx answer, so nothing was stored)."""
+    """A client's GPU package setup lookups. Concurrent calls of one client that
+    need the same package set share one lookup while it is in flight (then each
+    later call asks again: the setup key replays the same job). A lookup that
+    fails is dropped. Setup jobs are never cancelled."""
 
     MAX_KEYS = 4096
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.locks: Dict[str, threading.Lock] = {}
-        self.jobs: Dict[str, _SetupJob] = {}  # package set key -> its setup job
-        self.ids: Dict[str, _SetupJob] = {}   # setup job id -> the same
-        self.chosen: "OrderedDict[str, Tuple[str, str]]" = OrderedDict()  # submit key -> (package set, setup id)
-        # Submit keys whose GPU body was built without a setup job (the
-        # packages were stored): what a redelivery needs to rebuild the body
-        # that waited for one.
+        self.inflight: Dict[str, "concurrent.futures.Future[Optional[str]]"] = {}
+        # Caller keys whose GPU body was built without a setup job (its packages
+        # were stored): what the reused-key resend needs (see recover).
         self.ready: "OrderedDict[str, Tuple[_gpu_setup.PackageSet, str]]" = OrderedDict()
 
-    def _remember(self, table: "OrderedDict[str, Any]", key: str, value: Any) -> None:
-        table[key] = value
-        table.move_to_end(key)
-        while len(table) > self.MAX_KEYS:
-            table.popitem(last=False)
-
     def setup_for(self, client: "Client", ps: "_gpu_setup.PackageSet", project: str, key: str) -> str:
-        with self.lock:
-            got = self.chosen.get(key) if key else None
-            held: Optional[_SetupJob] = None
-            if got is not None and got[0] == ps.key and got[1]:
-                held = self.ids.get(got[1])
-                if held is not None:
-                    held.waiting += 1  # held from the moment it is looked up
-            lock = self.locks.setdefault(ps.key, threading.Lock())
-        if got is not None and got[0] == ps.key:
-            if not got[1]:
-                return ""
-            if not _gone(client, got[1]):
-                with self.lock:
-                    self.chosen.move_to_end(key)
-                return got[1]
-            self._drop(got[1], held)  # failed or cancelled: never reused for this key
-        with lock:
-            setup = self._find(client, ps, project, key)
-        if key:
-            with self.lock:
-                self._remember(self.chosen, key, (ps.key, setup))
-                if not setup:
-                    self._remember(self.ready, key, (ps, project))
-        return setup
-
-    def _drop(self, setup_id: str, held: Optional[_SetupJob]) -> None:
-        with self.lock:
-            if held is not None:
-                held.waiting = max(0, held.waiting - 1)
-            self.ids.pop(setup_id, None)
-            for k, v in list(self.jobs.items()):
-                if v.id == setup_id:
-                    del self.jobs[k]
-            for k, (_, sid) in list(self.chosen.items()):
-                if sid == setup_id:
-                    del self.chosen[k]
-
-    def _find(self, client: "Client", ps: "_gpu_setup.PackageSet", project: str, key: str) -> str:
+        """The setup job id the GPU job waits for, or "" when its packages are stored."""
         if client._artifacts_ready(project, ps.artifacts):
+            if key:
+                with self.lock:
+                    self.ready[key] = (ps, project)
+                    self.ready.move_to_end(key)
+                    while len(self.ready) > self.MAX_KEYS:
+                        self.ready.popitem(last=False)
             return ""
-        with self.lock:
-            s = self.jobs.get(ps.key)
-            if s is not None:
-                s.waiting += 1  # hold it before asking how it is, so nobody cancels it meanwhile
-        if s is not None:
-            try:
-                # Shared while it runs. Once it succeeded its packages are stored
-                # (_artifacts_ready above); one that ended without them is replaced.
-                usable = not client.get(s.id).done
-            except PogoroError:
-                usable = True  # cannot tell: keep waiting for it
-            if usable:
-                return s.id
-            self._drop(s.id, s)
-        for n in range(1, MAX_SETUP_TRIES + 1):
-            attempts: List[int] = []
-            job = client._submit(_gpu_setup.setup_job(ps, project),
-                                 key=setup_idempotency_key(key, n) if key else "", attempts=attempts)
-            # A replay on a retry of our own lost submit is still ours.
-            created = not job.replayed or 0 in attempts
-            if job.replayed and key and _gone(client, job.id):
-                continue  # this key's earlier setup job failed or was cancelled: send the next one
-            s = _SetupJob(job.id, created=created, sure=not job.replayed)
-            s.waiting = 1
+        body = _gpu_setup.setup_job(ps, project)
+        name = setup_idempotency_key(body)
+        while True:
             with self.lock:
-                self.jobs[ps.key] = s
-                self.ids[s.id] = s
-            return s.id
-        raise PogoroError(0, "setup_failed", f"the package setup job failed {MAX_SETUP_TRIES} times for this "
-                          "idempotency key; submit with a new key")
+                fut = self.inflight.get(name)
+                lead = fut is None
+                if fut is None:
+                    fut = self.inflight[name] = concurrent.futures.Future()
+            if not lead:
+                got = fut.result()
+                if got is not None:
+                    return got
+                continue  # that lookup failed: make our own
+            try:
+                setup = self._find(client, body)
+            except BaseException:
+                with self.lock:
+                    self.inflight.pop(name, None)
+                fut.set_result(None)
+                raise
+            with self.lock:
+                self.inflight.pop(name, None)
+            fut.set_result(setup)
+            return setup
+
+    @staticmethod
+    def _find(client: "Client", body: Dict[str, Any]) -> str:
+        last = ""
+        for n in range(1, MAX_SETUP_TRIES + 1):
+            # A 5xx or connection error is retried with the same key and body.
+            job = client._submit(body, key=setup_idempotency_key(body, n))
+            if _setup_alive(client, job):
+                return job.id
+            last = job.id
+        raise PogoroError(0, "setup_failed", f"the package setup job failed {MAX_SETUP_TRIES} times (the last "
+                          f"was {last}); see its logs, then retry later", {"job_id": last})
 
     def has_ready(self, key: str) -> bool:
         with self.lock:
             return key in self.ready
 
-    def release(self, client: "Client", setup_id: str, *, used: bool, give_up: bool,
-                sure_only: bool = False) -> None:
-        """A submit that would wait for `setup_id` was sent or may be stored
-        (used), or not. With `sure_only`, it is cancelled only if this client
-        made it beyond doubt."""
-        cancel = False
-        with self.lock:
-            s = self.ids.get(setup_id)
-            if s is None:
-                return
-            s.waiting = max(0, s.waiting - 1)
-            s.used = s.used or used
-            cancel = give_up and s.waiting == 0 and not s.used and s.created and (s.sure or not sure_only)
-        if cancel:
-            self._drop(setup_id, None)
-            client._cancel_quietly(setup_id)
-
     def recover(self, client: "Client", key: str, body: Dict[str, Any]) -> Optional[Tuple[Any, Any, str]]:
-        """A GPU submit sent without a setup job (its packages were stored) was
-        answered `idempotency_key_reused`: an earlier submit with this key (in
-        another process, say) waited for a setup job. Find that setup job by
-        its keyed replay and send the body that waited for it. Returns (data,
-        headers, setup id), or None when no earlier setup job explains it."""
+        """A GPU submit sent without a setup job (its packages are stored) was
+        answered `idempotency_key_reused`: an earlier submit with this key may
+        have waited for the setup job of these packages. Send the body that
+        waited for it (a succeeded one included), which replays that submit.
+        Returns (data, headers, setup id), or None when no earlier setup job
+        explains it or that body is reused too."""
         with self.lock:
             got = self.ready.get(key)
         if got is None:
             return None
-        ps, project = got
+        setup_body = _gpu_setup.setup_job(*got)
         for n in range(1, MAX_SETUP_TRIES + 1):
-            attempts: List[int] = []
-            job = client._submit(_gpu_setup.setup_job(ps, project), key=setup_idempotency_key(key, n),
-                                 attempts=attempts)
-            if not job.replayed or 0 in attempts:
-                # No earlier setup job had this key: the one just made is not needed.
-                client._cancel_quietly(job.id)
-                return None
+            job = client._submit(setup_body, key=setup_idempotency_key(setup_body, n))
+            if not job.replayed:
+                return None  # there was none (the one just sent is not cancelled either)
+            if not _setup_alive(client, job):
+                continue  # the earlier submit would have waited for the next one
             waited = dict(body, after=list(body.get("after") or []) + [job.id])
             try:
                 data, headers = client._exchange("POST", "/jobs", waited, idempotency_key=key)
             except IdempotencyKeyReused:
-                continue  # the earlier body waited for a later setup job (`:setup:N`)
+                return None
             return data, headers, job.id
         return None
 

@@ -20,6 +20,9 @@ from pogoro.runtimes import ACCEL_DIR, RUNTIMES, build_job
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SHARED = pathlib.Path(__file__).resolve().parent / "shared"
+# pgr-setup: + SHA-256 of the canonical JSON (sorted keys, no whitespace, UTF-8)
+# of the shared example's setup body: the same in the Node and Rust SDKs.
+SHARED_EXAMPLE_SETUP_KEY = "pgr-setup:3105a0b2f810ab6cbfbd7c91f3288348b53c23ed23f3c45a1a24bac4a7a7eb9f"
 PYTORCH = RUNTIMES["pytorch"].image
 
 
@@ -366,9 +369,10 @@ class Run(unittest.TestCase):
             self.c.run("python a.py", gpu_enabled=True, sources={"a.py": "import tensorrt\n"})
         self.assertEqual(cm.exception.code, "gpu_required")
         self.assertIn("refused", cm.exception.message)
-        # The setup job (TensorRT for the GPU job) is cancelled; no CPU job is sent.
+        # No CPU job is sent, and the setup job (TensorRT for the GPU job) is
+        # never cancelled: its package cache is reused.
         self.assertEqual([p.get("class") for p in self.posts()], [None, "gpu.s"])
-        self.assertEqual(Fake.state["cancelled"], ["j1"])
+        self.assertNotIn("cancelled", Fake.state)
 
     def test_gpu_job_with_packages_gets_a_setup_job_then_reuses_it(self):
         job = self.c.run("python v.py", gpu=True, packages=["onnxruntime"],
@@ -400,30 +404,47 @@ class Run(unittest.TestCase):
         self.c.run("python v.py", gpu=True, packages=["onnxruntime"], sources={"v.py": "import cupy\n"})
         self.assertEqual(len(self.posts()), 2)
 
-    def test_setup_job_key_follows_the_job_key(self):
+    def test_setup_job_key_comes_from_its_package_set(self):
         job = self.c.run("python a.py", gpu=True, packages=["cupy"], idempotency_key="order-1")
-        self.assertEqual(Fake.state["keys"], ["order-1:setup", "order-1"])
+        setup = self.posts()[0]
+        want = "pgr-setup:" + hashlib.sha256(json.dumps(setup, sort_keys=True, separators=(",", ":"),
+                                                        ensure_ascii=False).encode()).hexdigest()
+        self.assertEqual(Fake.state["keys"], [want, "order-1"])
+        self.assertEqual(gpu_setup_key(setup), want)
+        self.assertEqual((gpu_setup_key(setup, 2), gpu_setup_key(setup, 3)), (want + ":2", want + ":3"))
         self.assertEqual(job.setup_job, "j1")
-        self.assertEqual(gpu_setup_key("k" * 128), gpu_setup_key("k" * 128))
-        self.assertLessEqual(len(gpu_setup_key("k" * 128)), 128)
-        self.assertTrue(gpu_setup_key("k" * 128).endswith(":setup"))
+        # The caller's key plays no part: another key, item or client gets the same setup job.
+        other = Client(self.c.base_url, "k", sleep=lambda s: None, max_retries=0)
+        job2 = other.run("python b.py", gpu=True, packages=["cupy"], idempotency_key="order-2")
+        self.assertEqual(Fake.state["keys"][2:], [want, "order-2"])
+        self.assertEqual(job2.setup_job, "j1")
+
+    def test_the_setup_key_of_the_shared_example(self):
+        # The cross-SDK vector: tests/shared/gpu_setup.json's example setup body.
+        ex = json.loads((SHARED / "gpu_setup.json").read_text())["example"]
+        self.assertEqual(gpu_setup_key(ex["setup_job"]), SHARED_EXAMPLE_SETUP_KEY)
 
     def test_jobs_share_one_running_setup_job(self):
         Fake.state["status"] = {"j1": "running"}
         a = self.c.run("python a.py", gpu=True, packages=["cupy"])
         b = self.c.run("python b.py", gpu=True, packages=["cupy"])
         posts = self.posts()
-        self.assertEqual([p.get("class") for p in posts], [None, "gpu.s", "gpu.s"])
+        # The second call replays the same setup job under its package set's key.
+        self.assertEqual([p.get("class") for p in posts], [None, "gpu.s", None, "gpu.s"])
+        self.assertEqual(Fake.state["keys"][0], Fake.state["keys"][2])
         self.assertEqual((a.setup_job, b.setup_job), ("j1", "j1"))
-        self.assertEqual(posts[2]["after"], ["j1"])
+        self.assertEqual(posts[3]["after"], ["j1"])
 
     def test_a_failed_setup_job_is_not_shared(self):
         Fake.state["status"] = {"j1": "running"}
         self.c.run("python a.py", gpu=True, packages=["cupy"])
         Fake.state["status"] = {"j1": "failed"}
         b = self.c.run("python b.py", gpu=True, packages=["cupy"])
-        self.assertEqual([p.get("class") for p in self.posts()], [None, "gpu.s", None, "gpu.s"])
-        self.assertEqual(b.setup_job, "j3")
+        keys = Fake.state["keys"]
+        self.assertEqual([p.get("class") for p in self.posts()], [None, "gpu.s", None, None, "gpu.s"])
+        self.assertEqual((keys[2], keys[3]), (keys[0], keys[0] + ":2"))
+        self.assertEqual(b.setup_job, "j4")
+        self.assertNotIn("cancelled", Fake.state)
 
     def test_retry_after_a_key_limit_sends_the_same_body(self):
         tries = []
@@ -436,18 +457,20 @@ class Run(unittest.TestCase):
         Fake.state.update(refuse=limit_once, status={"j1": "running"})
         (r,) = self.c.run_many([{"command": "python a.py", "idempotency_key": "item-1"}], gpu=True,
                                packages=["cupy"], timeout=5)
-        setup, gpu1, gpu2 = self.posts()
-        self.assertEqual(gpu1, gpu2)
-        self.assertEqual(Fake.state["keys"], ["item-1:setup", "item-1", "item-1"])
+        setup1, gpu1, setup2, gpu2 = self.posts()
+        self.assertEqual((setup1, gpu1), (setup2, gpu2))
+        keys = Fake.state["keys"]
+        self.assertEqual(keys, [keys[0], "item-1", keys[0], "item-1"])
         self.assertNotIn("cancelled", Fake.state)
 
-    def test_a_replayed_setup_job_is_never_cancelled(self):
-        # The setup job came back from an earlier submit with the same key: not this call's to cancel.
-        Fake.state.update(gpu=True, made={"order-2:setup": "j-old"}, refuse=REFUSE_GPU)
+    def test_a_cpu_fallback_never_cancels_the_setup_job(self):
+        Fake.state.update(gpu=True, refuse=REFUSE_GPU)
         job = self.c.run("python a.py", gpu_enabled=True, packages=["cupy"], idempotency_key="order-2")
         self.assertTrue(job.fallback)
         self.assertNotIn("cancelled", Fake.state)
-        self.assertEqual(Fake.state["keys"], ["order-2:setup", "order-2", "order-2"])
+        keys = Fake.state["keys"]
+        self.assertEqual(keys[1:], ["order-2", "order-2"])
+        self.assertTrue(keys[0].startswith("pgr-setup:"))
 
     def test_gpu_job_without_packages_is_unchanged(self):
         self.c.run("python t.py", gpu=True)
@@ -464,11 +487,12 @@ class Run(unittest.TestCase):
         job = self.c.run("python a.py", gpu_enabled=True, packages=["cupy"])
         setup, gpu = self.posts()
         self.assertEqual((gpu["class"], job.fallback, job.setup_job), ("gpu.s", "", "j1"))
-        # Refused: the setup job is cancelled and the job runs on CPUs, installing its packages itself.
+        # Refused: the job runs on CPUs, installing its packages itself; the
+        # setup job (replayed by its package set's key) is not cancelled.
         Fake.state.update(posts=[], refuse=REFUSE_GPU)
         job = self.c.run("python a.py", gpu_enabled=True, packages=["cupy"])
         setup, gpu, cpu = self.posts()
-        self.assertEqual(Fake.state["cancelled"], ["j1"])
+        self.assertNotIn("cancelled", Fake.state)
         self.assertIn("'cupy'", cpu["command"][2])
         self.assertIn("PGR_ACCEL_SHIM", cpu["env"])
         self.assertIn("refused", job.fallback)

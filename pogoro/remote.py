@@ -350,8 +350,9 @@ class _Call:
         self.out_name = f"pgr-remote-{self.tag}-result"
         self.job_id = ""
         self.setup_job = ""
-        # One key for the call's job: the GPU job, its setup job (`:setup`) and
-        # a CPU fallback all derive from it, so a retried submit is never a second job.
+        # One key for the call's job, used by the GPU job and a CPU fallback alike,
+        # so a retried submit is never a second job. (A setup job's key comes from
+        # its package set: see Client._with_packages.)
         self.submit_key = new_idempotency_key()
 
     def _packages(self, fn: Callable[..., Any], packages: Any, image: Optional[str], runtime: Optional[str], gpu: Any,
@@ -425,7 +426,7 @@ class _Call:
             reused = isinstance(e, IdempotencyKeyReused)
             if self._cpu_build is None or not (reused or _gpu_refused(e)):
                 raise
-            # The setup job, if this call made it, was cancelled by the client.
+            # A setup job is never cancelled: its package cache is reused.
             self.setup_job = ""
             # The GPU submit was refused, so nothing ran: run the call on CPUs
             # instead, under the same key (a refused submit stores nothing).

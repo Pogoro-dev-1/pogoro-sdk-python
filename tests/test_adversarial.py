@@ -172,222 +172,421 @@ class GarbledJobAnswers(Coordinator):
 
 
 class SetupJobs(Coordinator):
+    """The setup job design shared by the three SDKs: a setup job's key comes
+    from its package set (pgr-setup:<sha256>), and the SDK never cancels one."""
     PKGS = ["numpy"]
 
-    def test_a_garbled_answer_to_a_stored_gpu_submit_keeps_its_setup_job(self):
-        def gpu_post(h, body):
+    def run_gpu(self, key=None, client=None, cmd="python train.py", **kw):
+        c = client or self.client(**kw)
+        return c.run(cmd, gpu=True, packages=self.PKGS, idempotency_key=key)
+
+    def setup_posts(self):
+        return [x["key"] for x in self.st.seen if x["m"] == "POST" and x["p"] == "/v1/jobs"
+                and str(x["key"] or "").startswith("pgr-setup:")]
+
+    def assert_setups_untouched(self):
+        ids = {j["id"] for j in self.setup_jobs()}
+        self.assertTrue(ids)
+        self.assertEqual([c for c in self.cancels() if c.split("/")[3] in ids], [])
+        for j in self.setup_jobs():
+            self.assertNotEqual(j["status"], "cancelled")
+
+    def store_packages(self):
+        """Every live setup job succeeded, and the packages are stored."""
+        names = set()
+        for j in self.setup_jobs():
+            if j["status"] not in ("failed", "cancelled"):
+                j["status"] = "succeeded"
+            names |= {o["artifact"] for o in j["body"]["outputs"]}
+        self.st.artifacts = [{"id": "art%d" % i, "name": n, "version": "v1", "project_id": "p1", "digest": "sha256:x"}
+                             for i, n in enumerate(sorted(names))]
+        self.st.hooks[("GET", "/v1/artifacts/art")] = lambda h, b: (200, {"url": self.base + "/store/blob"}, {})
+        self.st.hooks[("GET", "/store/")] = lambda h, b: (206, b"x", {"Content-Range": "bytes 0-0/1"})
+
+    def hook_gpu_post(self, fn):
+        """fn(handler, body, n) for the n-th GPU submit (from 1); None passes it on."""
+        n = {"n": 0}
+
+        def post(h, body):
             if h.path.split("?")[0] == "/v1/jobs" and str(body.get("class", "")).startswith("gpu"):
-                self.st.submit(h.headers.get("Idempotency-Key"), body)  # stored
-                return 200, b"<html>proxy error</html>", {}
-            return None
-        self.st.hooks[("POST", "/v1/jobs")] = gpu_post
-        with self.assertRaises(PogoroError) as cm:
-            self.client().run("python train.py", gpu=True, packages=self.PKGS, idempotency_key="g1")
-        self.assertEqual(cm.exception.code, "invalid_response")
-        (gpu,) = self.gpu_jobs()
-        for a in gpu["body"]["after"]:
-            self.assertEqual(self.st.jobs[a]["status"], "queued")  # never cancelled
-        self.assertEqual(self.cancels(), [])
-
-    def test_a_refusal_while_another_job_looks_the_setup_job_up_does_not_cancel_it(self):
-        K1, K2 = "item-one", "item-two"
-
-        def post_jobs(h, body):
-            if h.path.split("?")[0] == "/v1/jobs" and h.headers.get("Idempotency-Key") == K1 and \
-                    str(body.get("class", "")).startswith("gpu"):
-                time.sleep(0.3)
-                return 400, {"error": {"code": "invalid_field", "message": "env too large"}}, {}
-            return None
-
-        def get_job(h, body):
-            jid = h.path.split("?")[0].rsplit("/", 1)[1]
-            if jid in [j["id"] for j in self.setup_jobs()]:
-                snap = dict(self.st.jobs[jid])
-                snap.pop("body", None)
-                time.sleep(1.0)  # the answer is made now, delivered late
-                return 200, snap, {}
-            return None
-        self.st.hooks[("POST", "/v1/jobs")] = post_jobs
-        self.st.hooks[("GET", "/v1/jobs/")] = get_job
-        c = self.client()
-        out = {}
-
-        def go(k):
-            try:
-                out[k] = c.run("python train.py", gpu=True, packages=self.PKGS, idempotency_key=k)
-            except Exception as e:  # noqa: BLE001
-                out[k] = e
-        t1 = threading.Thread(target=go, args=(K1,))
-        t1.start()
-        time.sleep(0.1)
-        t2 = threading.Thread(target=go, args=(K2,))
-        t2.start()
-        t1.join()
-        t2.join()
-        self.assertIsInstance(out[K1], PogoroError)
-        (gpu,) = self.gpu_jobs()
-        for a in gpu["body"]["after"]:
-            self.assertEqual(self.st.jobs[a]["status"], "queued")
-
-    def test_a_key_limit_never_cancels_the_setup_job(self):
-        limit = {"on": True}
-
-        def post_limit(h, body):
-            if h.path.split("?")[0] == "/v1/jobs" and limit["on"] and str(body.get("class", "")).startswith("gpu"):
-                return 429, {"error": {"code": "key_limit_reached", "message": "daily", "limit": "daily_jobs"}}, {}
-            return None
-        self.st.hooks[("POST", "/v1/jobs")] = post_limit
-        c = self.client()
-        with self.assertRaises(KeyLimitExceeded):
-            c.run("python train.py", gpu=True, packages=["scipy"], idempotency_key="msg-42")
-        limit["on"] = False
-        j = c.run("python train.py", gpu=True, packages=["scipy"], idempotency_key="msg-42")
-        self.assertEqual(self.st.jobs[j.setup_job]["status"], "queued")
-        j2 = self.client().run("python train.py", gpu=True, packages=["scipy"], idempotency_key="msg-42")
-        self.assertEqual((j2.replayed, j2.id, j2.setup_job), (True, j.id, j.setup_job))
-        self.assertEqual(self.cancels(), [])
-
-    def test_a_key_is_never_left_on_a_cancelled_setup_job(self):
-        refuse = {"on": True}
-
-        def post(h, body):
-            if h.path.split("?")[0] == "/v1/jobs" and refuse["on"] and str(body.get("class", "")).startswith("gpu"):
-                return 400, {"error": {"code": "invalid_field", "message": "bad env"}}, {}
+                n["n"] += 1
+                return fn(h, body, n["n"])
             return None
         self.st.hooks[("POST", "/v1/jobs")] = post
-        c = self.client()
-        with self.assertRaises(PogoroError):
-            c.run("python train.py", gpu=True, packages=self.PKGS, idempotency_key="k7")
-        (first,) = self.setup_jobs()
-        self.assertEqual(first["status"], "cancelled")  # refused for good: ours, so cancelled
-        refuse["on"] = False
-        j = c.run("python train.py", gpu=True, packages=self.PKGS, idempotency_key="k7")
-        self.assertNotEqual(j.setup_job, first["id"])
-        self.assertEqual(self.st.jobs[j.setup_job]["status"], "queued")
-        keys = [s["key"] for s in self.st.seen if s["m"] == "POST" and s["p"] == "/v1/jobs"]
-        self.assertIn("k7:setup:2", keys)
-        self.assertEqual(setup_idempotency_key("k" * 128, 2)[-8:], ":setup:2")
-        self.assertLessEqual(len(setup_idempotency_key("k" * 128, 12)), 128)
+        return n
 
-    def test_a_setup_job_whose_first_answer_was_lost_is_still_ours(self):
-        dropped = {"n": 0}
+    def lose(self, h, body):
+        self.st.submit(h.headers.get("Idempotency-Key"), body)  # stored, but the answer is lost
+        h.close_connection = True
+        h.connection.close()
+        return "handled"
 
-        def post(h, body):
-            if h.path.split("?")[0] != "/v1/jobs":
-                return None
-            if not str(body.get("class", "")).startswith("gpu") and dropped["n"] == 0:
-                dropped["n"] += 1
-                self.st.submit(h.headers.get("Idempotency-Key"), body)  # stored, but the answer is lost
-                h.close_connection = True
-                h.connection.close()
-                return "handled"
-            if str(body.get("class", "")).startswith("gpu"):
-                return 400, {"error": {"code": "invalid_field", "message": "bad env"}}, {}
-            return None
-        self.st.hooks[("POST", "/v1/jobs")] = post
-        with self.assertRaises(PogoroError):
-            self.client(max_retries=2, sleep=lambda s: None).run(
-                "python train.py", gpu=True, packages=self.PKGS, idempotency_key="lost-1")
+    # -- keys ------------------------------------------------------------
+    def test_the_setup_key_is_the_same_across_clients_items_and_keys(self):
+        a = self.run_gpu("item-a")
+        b = self.run_gpu("item-b")
+        self.client().run_many([{"command": "python p.py %d" % i, "idempotency_key": "batch-%d" % i}
+                                for i in range(3)], gpu=True, packages=self.PKGS, timeout=0.2, keep_going=True)
+        keys = self.setup_posts()
+        self.assertEqual(len(set(keys)), 1, keys)
+        self.assertTrue(keys[0].startswith("pgr-setup:") and len(keys[0]) == 74)
+        self.assertEqual(len(self.setup_jobs()), 1)
+        self.assertEqual(a.setup_job, b.setup_job)
         (setup,) = self.setup_jobs()
-        self.assertEqual(setup["status"], "cancelled")
+        self.assertEqual(keys[0], setup_idempotency_key(setup["body"]))
 
-    def lost_then(self, then, n):
-        """GPU submits: the first is stored but its answer is lost, the next `n` get `then`."""
-        tries = {"n": 0}
+    def test_a_key_of_128_characters(self):
+        key = "k" * 128
+        job = self.run_gpu(key)
+        again = self.run_gpu(key)
+        self.assertEqual((again.replayed, again.id), (True, job.id))
+        gpu_keys = [x["key"] for x in self.st.seen if x["m"] == "POST" and x["key"] == key]
+        self.assertEqual(len(gpu_keys), 2)
 
-        def post(h, body):
-            if h.path.split("?")[0] != "/v1/jobs" or not str(body.get("class", "")).startswith("gpu"):
-                return None
-            tries["n"] += 1
-            if tries["n"] == 1:
-                self.st.submit(h.headers.get("Idempotency-Key"), body)
-                h.close_connection = True
-                h.connection.close()
-                return "handled"
-            return then
-        self.st.hooks[("POST", "/v1/jobs")] = post
-        return tries
+    def test_the_reserved_prefix_is_refused(self):
+        for key in ("pgr-setup:abc", "pgr-setup:" + "0" * 64, "x:cpu"):
+            with self.assertRaises(ValueError, msg=key):
+                self.run_gpu(key)
+        for key in ("x:setup", "x:setup:2", "pgr-setupx", "my-pgr-setup:1"):
+            self.assertEqual(C.check_idempotency_key(key), key)
+        self.assertEqual(self.st.jobs, {})
 
-    def test_a_refusal_after_a_lost_answer_keeps_the_setup_job(self):
-        for then, n in (((429, {"error": {"code": "rate_limited", "message": "slow down"}}, {}), 3),
-                        ((400, {"error": {"code": "invalid_field", "message": "proxy says no"}}, {}), 1)):
-            with self.subTest(status=then[0]):
+    # -- escalation --------------------------------------------------------
+    def test_a_dead_setup_job_escalates_to_2_then_3_then_setup_failed(self):
+        first = self.run_gpu("e1")
+        (s1,) = self.setup_jobs()
+        s1["status"] = "failed"
+        second = self.run_gpu("e2")
+        self.assertNotEqual(second.setup_job, first.setup_job)
+        self.assertEqual(self.setup_posts()[-1], setup_idempotency_key(s1["body"], 2))
+        self.st.jobs[second.setup_job]["status"] = "cancelled"
+        third = self.run_gpu("e3")
+        self.assertEqual(self.setup_posts()[-1], setup_idempotency_key(s1["body"], 3))
+        self.st.jobs[third.setup_job]["status"] = "failed"
+        with self.assertRaises(PogoroError) as cm:
+            self.run_gpu("e4")
+        self.assertEqual(cm.exception.code, "setup_failed")
+        self.assertIn(third.setup_job, cm.exception.message)
+        self.assertEqual(cm.exception.details["job_id"], third.setup_job)
+        self.assertEqual(len(self.setup_jobs()), 3)
+        self.assertEqual(self.cancels(), [])
+
+    def test_a_setup_job_the_server_has_forgotten_escalates(self):
+        self.run_gpu("f1")
+        (s1,) = self.setup_jobs()
+        del self.st.jobs[s1["id"]]  # its status reads 404
+        job = self.run_gpu("f2")
+        self.assertNotEqual(job.setup_job, s1["id"])
+        self.assertEqual(self.setup_posts()[-1], setup_idempotency_key(s1["body"], 2))
+
+    def test_an_unreadable_setup_status_is_raised_not_guessed(self):
+        self.run_gpu("u1")
+        (s1,) = self.setup_jobs()
+        self.st.hooks[("GET", "/v1/jobs/" + s1["id"])] = lambda h, b: (
+            503, {"error": {"code": "unavailable", "message": "x"}}, {})
+        with self.assertRaises(PogoroError) as cm:
+            self.run_gpu("u2", max_retries=1, sleep=lambda s: None)
+        self.assertEqual(cm.exception.status, 503)
+        self.assertEqual(len(self.setup_jobs()), 1)
+
+    # -- concurrency -------------------------------------------------------
+    def test_two_concurrent_first_calls_share_one_setup_job(self):
+        def slow(h, body):
+            if h.path.split("?")[0] == "/v1/jobs" and str(h.headers.get("Idempotency-Key")).startswith("pgr-setup:"):
+                time.sleep(0.4)
+            return None
+        self.st.hooks[("POST", "/v1/jobs")] = slow
+        for clients in ("one", "two"):
+            with self.subTest(clients=clients):
                 self.st.jobs.clear()
                 self.st.keys.clear()
                 self.st.seen.clear()
-                tries = self.lost_then(then, n)
+                shared = self.client()
+                out = []
+                threads = [threading.Thread(target=lambda k=k: out.append(
+                    self.run_gpu(k, client=shared if clients == "one" else None))) for k in ("c1", "c2")]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                self.assertEqual(len(self.setup_jobs()), 1)
+                self.assertEqual(len({j.setup_job for j in out}), 1)
+                self.assertEqual(len(self.setup_posts()), 1 if clients == "one" else 2)
+
+    # -- never cancelled -----------------------------------------------------
+    def test_no_path_cancels_a_setup_job(self):
+        def refused(h, b, n):
+            return 400, {"error": {"code": "invalid_field", "message": "bad env"}}, {}
+
+        def lost_then_429(h, b, n):
+            if n == 1:
+                return self.lose(h, b)
+            return 429, {"error": {"code": "rate_limited", "message": "slow"}}, {}
+
+        def lost_then(status):
+            def fn(h, b, n):
+                return self.lose(h, b) if n == 1 else (status, {"error": {"code": "x", "message": "x"}}, {})
+            return fn
+
+        cases = {"refusal": refused, "lost then 429": lost_then_429, "lost then 409": lost_then(409),
+                 "lost then 503": lost_then(503), "garbled": lambda h, b, n: (200, b"<html>", {})}
+        for name, fn in cases.items():
+            with self.subTest(name):
+                self.st.jobs.clear()
+                self.st.keys.clear()
+                self.st.seen.clear()
+                self.hook_gpu_post(fn)
                 with self.assertRaises(PogoroError):
-                    self.client(max_retries=3, sleep=lambda s: None).run(
-                        "python train.py", gpu=True, packages=self.PKGS, idempotency_key="amb-%d" % then[0])
-                self.assertEqual(tries["n"], 1 + n)
-                self.assertEqual(len(self.gpu_jobs()), 1)  # the first try was stored
-                self.assertEqual(self.cancels(), [])
-                self.assertTrue(all(j["status"] == "queued" for j in self.setup_jobs()))
+                    self.run_gpu("n-" + name.replace(" ", "-"), max_retries=3, sleep=lambda s: None)
+                self.assert_setups_untouched()
+        self.st.hooks.clear()
 
-    def test_a_lost_answer_keeps_the_setup_job_for_a_later_refusal_too(self):
-        tries = self.lost_then((400, {"error": {"code": "invalid_field", "message": "no"}}, {}), 1)
-        c = self.client(max_retries=0)
-        for _ in range(2):  # the caller tries again; the second try is refused for good
-            with self.assertRaises(PogoroError):
-                c.run("python train.py", gpu=True, packages=self.PKGS, idempotency_key="again-1")
-        self.assertEqual(tries["n"], 2)
-        self.assertEqual(self.cancels(), [])
+        with self.subTest("abort"):
+            real = C.Client._exchange
 
-    def test_a_reused_key_cancels_only_a_setup_job_surely_ours(self):
-        made = {"n": 0}
+            def interrupt(c, method, path, body=None, *a, **kw):
+                if method == "POST" and isinstance(body, dict) and str(body.get("class", "")).startswith("gpu"):
+                    raise KeyboardInterrupt
+                return real(c, method, path, body, *a, **kw)
+            with mock.patch.object(C.Client, "_exchange", interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.run_gpu("n-abort")
+            self.assert_setups_untouched()
 
-        def post(h, body):
-            if h.path.split("?")[0] != "/v1/jobs":
-                return None
-            key = h.headers.get("Idempotency-Key")
-            if key.endswith(":setup") and made["n"] == 0:
-                made["n"] += 1
-                self.st.submit(key, body)  # made (by another process, say), then a 503
-                return 503, {"error": {"code": "unavailable", "message": "x"}}, {}
-            if str(body.get("class", "")).startswith("gpu"):
-                return 422, {"error": {"code": "idempotency_key_reused", "message": "reused"}}, {}
-            return None
-        self.st.hooks[("POST", "/v1/jobs")] = post
-        with self.assertRaises(IdempotencyKeyReused):
-            self.client(max_retries=2, sleep=lambda s: None, gpu_enabled=True).run(
-                "python train.py", gpu=True, packages=self.PKGS, idempotency_key="shared-1")
-        self.assertEqual(self.cancels(), [])
+        with self.subTest("timeout"):
+            c = self.client(sleep=lambda s: time.sleep(0.02))
+            with self.assertRaises(WaitTimeout):
+                c.invoke("python train.py", gpu=True, packages=self.PKGS, timeout=0.2)
+            self.assertEqual(len(self.cancels()), 1)  # the GPU job only
+            self.assert_setups_untouched()
 
-    def test_a_fallen_back_key_is_redelivered_without_setup_jobs(self):
-        self.st.gpu_refuse = True
-        with mock.patch.object(C.Client, "_artifacts_ready", return_value=True):
-            cmd = "python -c 'import torch; torch.zeros(1).cuda()'"  # wants a GPU, may fall back
-            first = self.client(gpu_enabled=True).run(cmd, packages=self.PKGS, idempotency_key="fb-1")
-            again = self.client(gpu_enabled=True).run(cmd, packages=self.PKGS, idempotency_key="fb-1")
-        self.assertTrue(first.fallback)
-        self.assertEqual((again.replayed, again.id), (True, first.id))
-        keys = [x["key"] for x in self.st.seen if x["m"] == "POST" and x["p"] == "/v1/jobs"]
-        self.assertFalse([k for k in keys if ":setup" in k], keys)
-        self.assertEqual(self.setup_jobs(), [])
+        with self.subTest("batch stop"):
+            with self.assertRaises(WaitTimeout):
+                self.client(sleep=lambda s: time.sleep(0.02)).run_many(
+                    ["python a.py", "python b.py"], gpu=True, packages=self.PKGS, timeout=0.3)
+            self.assert_setups_untouched()
 
+        with self.subTest("cpu fallback"):
+            self.st.gpu_refuse = True
+            job = self.client(gpu_enabled=True).run("python -c 'import torch; torch.zeros(1).cuda()'",
+                                                    packages=self.PKGS, idempotency_key="n-fb")
+            self.st.gpu_refuse = False
+            self.assertTrue(job.fallback)
+            self.assert_setups_untouched()
+
+    # -- redelivery ----------------------------------------------------------
     def test_a_redelivery_after_the_setup_job_succeeded_gets_its_job_back(self):
-        first = self.client().run("python train.py", gpu=True, packages=["pandas"], idempotency_key="queue-msg-7")
-        self.st.jobs[first.setup_job]["status"] = "succeeded"
-        names = sorted({o["artifact"] for o in self.st.jobs[first.setup_job]["body"]["outputs"]})
-        self.st.artifacts = [{"id": "art%d" % i, "name": n, "version": "v1", "project_id": "p1", "digest": "sha256:x"}
-                             for i, n in enumerate(names)]
-        self.st.hooks[("GET", "/v1/artifacts/art")] = lambda h, b: (200, {"url": self.base + "/store/blob"}, {})
-        self.st.hooks[("GET", "/store/")] = lambda h, b: (206, b"x", {"Content-Range": "bytes 0-0/1"})
-        again = self.client().run("python train.py", gpu=True, packages=["pandas"], idempotency_key="queue-msg-7")
-        self.assertEqual((again.replayed, again.id, again.setup_job), (True, first.id, first.setup_job))
-        self.assertEqual(len(self.st.jobs), 2)
+        # Also with a 429 or a 503 on the setup lookup (adapted from Node's ownreplay429b).
+        for first in (None, 429, 503):
+            with self.subTest(first=first):
+                self.st.jobs.clear()
+                self.st.keys.clear()
+                self.st.hooks.clear()
+                self.st.artifacts = []
+                job = self.run_gpu("queue-msg-7")
+                self.store_packages()
+                if first:
+                    once = {"done": False}
+
+                    def busy(h, body):
+                        if str(h.headers.get("Idempotency-Key")).startswith("pgr-setup:") and not once["done"]:
+                            once["done"] = True
+                            return first, {"error": {"code": "busy", "message": "busy"}}, {}
+                        return None
+                    self.st.hooks[("POST", "/v1/jobs")] = busy
+                again = self.run_gpu("queue-msg-7", max_retries=2, sleep=lambda s: None)  # a fresh client
+                self.assertEqual((again.replayed, again.id, again.setup_job), (True, job.id, job.setup_job))
+                self.assertEqual(len(self.st.jobs), 2)
+
+    def test_items_that_shared_a_setup_job_are_each_redelivered(self):
+        # Adapted from Node's shared_redeliver / shared_redeliver2.
+        for state in ("queued", "succeeded"):
+            with self.subTest(state=state):
+                self.st.jobs.clear()
+                self.st.keys.clear()
+                self.st.hooks.clear()
+                self.st.artifacts = []
+                c1 = self.client()
+                first = [self.run_gpu("msg-%d" % i, client=c1, cmd="python part.py %d" % i) for i in range(3)]
+                self.assertEqual(len({j.setup_job for j in first}), 1)
+                if state == "succeeded":
+                    self.store_packages()
+                c2 = self.client()
+                for i in (1, 0, 2):
+                    again = self.run_gpu("msg-%d" % i, client=c2, cmd="python part.py %d" % i)
+                    self.assertEqual((again.replayed, again.id), (True, first[i].id))
+                self.assertEqual(len(self.st.jobs), 4)
+                self.assertEqual(self.cancels(), [])
+
+    def test_run_many_items_sharing_a_setup_job_never_cancel_it(self):
+        # Node's sharedmix: one item ok, one refused, one stored with its answer lost, one stored then a 500.
+        def mixed(h, body, n):
+            what = body["command"][-1].rsplit(" ", 1)[-1]
+            if what == "refuse":
+                return 400, {"error": {"code": "invalid", "message": "no"}}, {}
+            if what == "lost":
+                return self.lose(h, body)
+            if what == "fivexx":
+                self.st.submit(h.headers.get("Idempotency-Key"), body)
+                return 500, {"error": {"code": "internal", "message": "oops"}}, {}
+            return None
+        self.hook_gpu_post(mixed)
+        out = self.client(sleep=lambda s: time.sleep(0.02)).run_many(
+            ["python part.py ok", "python part.py refuse", "python part.py lost", "python part.py fivexx"],
+            gpu=True, packages=self.PKGS, timeout=0.3, keep_going=True, parallel=4)
+        self.assertTrue(any(isinstance(x, PogoroError) and x.status == 400 for x in out))
+        self.assertEqual(len(self.setup_jobs()), 1)
+        (setup,) = self.setup_jobs()
+        self.assertNotEqual(setup["status"], "cancelled")
+        for j in self.gpu_jobs():
+            self.assertEqual(j["body"]["after"], [setup["id"]])
 
     def test_a_reused_key_with_no_earlier_setup_job_still_raises(self):
-        self.st.artifacts = []
         self.st.submit("taken", {"image": "other", "command": ["x"]})
         with mock.patch.object(C.Client, "_artifacts_ready", return_value=True):
             with self.assertRaises(IdempotencyKeyReused):
-                self.client().run("python train.py", gpu=True, packages=self.PKGS, idempotency_key="taken")
-        # The setup job made while looking was cancelled again.
-        self.assertTrue(all(j["status"] == "cancelled" for j in self.setup_jobs()))
+                self.run_gpu("taken")
+        self.assertEqual(self.cancels(), [])
+
+    def test_a_changed_body_under_the_same_key_raises_and_leaves_the_setup_job(self):
+        # Node's ownreplay429 B: the caller changed an option under the same key.
+        job = self.run_gpu("K")
+        with self.assertRaises(IdempotencyKeyReused):
+            self.run_gpu("K", cmd="python train.py --lr 2")
+        self.assertEqual(self.st.jobs[job.setup_job]["status"], "queued")
+        self.assertEqual(self.cancels(), [])
+
+    def test_a_redelivery_whose_setup_job_died_raises_reused(self):
+        # Node's deadreplay: K's job waits on a setup job that then failed.
+        for stored in (False, True):
+            with self.subTest(stored=stored):
+                self.st.jobs.clear()
+                self.st.keys.clear()
+                self.st.hooks.clear()
+                self.st.artifacts = []
+                job = self.run_gpu("K")
+                self.st.jobs[job.setup_job]["status"] = "failed"
+                other = self.run_gpu("K2")  # escalates to :2
+                self.assertNotEqual(other.setup_job, job.setup_job)
+                if stored:
+                    self.store_packages()
+                with self.assertRaises(IdempotencyKeyReused):
+                    self.run_gpu("K")
+                self.assertEqual(self.cancels(), [])
+
+    def test_redeliveries_after_a_cpu_fallback_create_no_setup_job(self):
+        # Node's exhaust A: a key whose GPU submit fell back, redelivered seven times.
+        self.st.gpu_refuse = True
+        cmd = "python -c 'import torch; torch.zeros(1).cuda()'"
+        first = self.client(gpu_enabled=True).run(cmd, packages=self.PKGS, idempotency_key="K-A")
+        for _ in range(7):
+            again = self.client(gpu_enabled=True).run(cmd, packages=self.PKGS, idempotency_key="K-A")
+            self.assertEqual((again.replayed, again.id), (True, first.id))
+        self.assertEqual(len(self.setup_jobs()), 1)
+        self.assertEqual(len(set(self.setup_posts())), 1)
+        # With the packages stored, a redelivery sends no setup job at all.
+        self.st.seen.clear()
+        with mock.patch.object(C.Client, "_artifacts_ready", return_value=True):
+            again = self.client(gpu_enabled=True).run(cmd, packages=self.PKGS, idempotency_key="K-A")
+        self.assertEqual((again.replayed, again.id), (True, first.id))
+        self.assertEqual(self.setup_posts(), [])
+        self.assertEqual(self.cancels(), [])
+
+    def test_refusals_until_credit_is_added_never_run_out_of_setup_keys(self):
+        # Node's exhaust B: the GPU job is refused (402) six times, then taken.
+        self.hook_gpu_post(lambda h, b, n: (402, {"error": {"code": "insufficient_credit", "message": "top up"}}, {})
+                           if n <= 6 else None)
+        for _ in range(6):
+            with self.assertRaises(PogoroError) as cm:
+                self.run_gpu("K-B")
+            self.assertEqual(cm.exception.status, 402)
+        job = self.run_gpu("K-B")
+        self.assertEqual(self.st.jobs[job.id]["body"]["after"], [job.setup_job])
+        self.assertEqual(len(self.setup_jobs()), 1)
+        self.assertEqual(self.cancels(), [])
+
+    def test_an_empty_or_odd_2xx_answer_to_the_gpu_submit(self):
+        # Node's empty2xx: the job may be stored; nothing is cancelled and a retry replays it.
+        for raw in (b"", b"null", b'"ok"', b"[]", b"{}"):
+            with self.subTest(raw=raw):
+                self.st.jobs.clear()
+                self.st.keys.clear()
+                self.st.seen.clear()
+
+                def odd(h, body, n, raw=raw):
+                    if n == 1:
+                        self.st.submit(h.headers.get("Idempotency-Key"), body)
+                        return 201, raw, {}
+                    return None
+                self.hook_gpu_post(odd)
+                with self.assertRaises(PogoroError) as cm:
+                    self.run_gpu("odd")
+                self.assertEqual(cm.exception.code, "invalid_response")
+                self.assertEqual(self.cancels(), [])
+                again = self.run_gpu("odd")
+                self.assertTrue(again.replayed)
+                self.assertEqual(len(self.gpu_jobs()), 1)
 
 
 class Cancels(Coordinator):
+    def running(self):
+        _, job, _ = self.st.submit("r-%f" % time.monotonic(), {"image": "x", "command": ["y"]})
+        job["status"] = "running"
+        return job["id"]
+
+    def test_a_failed_cancel_of_a_main_job_is_retried(self):
+        # Node's cancelfail, for the main job: a 503 or a dropped connection on the cancel.
+        for how in ("503", "network"):
+            with self.subTest(how=how):
+                jid = self.running()
+                n = {"n": 0}
+
+                def flaky(h, body, jid=jid, how=how):
+                    if h.path != f"/v1/jobs/{jid}/cancel":
+                        return None
+                    n["n"] += 1
+                    if n["n"] > 1:
+                        return None
+                    if how == "503":
+                        return 503, {"error": {"code": "unavailable", "message": "x"}}, {}
+                    h.close_connection = True
+                    h.connection.close()
+                    return "handled"
+                self.st.hooks[("POST", f"/v1/jobs/{jid}/cancel")] = flaky
+                c = self.client(max_retries=2, sleep=lambda s: None)
+                with self.assertRaises(WaitTimeout):
+                    c.follow(jid, timeout=0.1)
+                self.assertEqual(n["n"], 2)
+                self.assertEqual(self.st.jobs[jid]["status"], "cancelled")
+
+    def test_follow_ends_by_its_deadline_when_logs_never_advance(self):
+        # Node's logsloop: a /logs that ignores after_seq.
+        jid = self.running()
+        reads = {"n": 0}
+
+        def stuck(h, b):
+            reads["n"] += 1
+            return 200, {"chunks": [{"seq": 1, "text": "x\n"}], "next_seq": 1}, {}
+        self.st.hooks[("GET", f"/v1/jobs/{jid}/logs")] = stuck
+        c = self.client(sleep=lambda s: time.sleep(0.05))
+        self.assertEqual(len(list(c.logs(jid))), 1)  # one page, then it stops
+        t0 = time.monotonic()
+        with self.assertRaises(WaitTimeout):
+            c.follow(jid, timeout=1)
+        self.assertLess(time.monotonic() - t0, 4)
+
+        jid = self.running()  # the timeout cancelled the first one
+        self.st.hooks[("GET", f"/v1/jobs/{jid}/logs")] = stuck
+
+        async def main():
+            ac = AsyncClient(self.base, TOK)
+            self.assertEqual(len([x async for x in ac.logs(jid)]), 1)
+            with self.assertRaises(WaitTimeout):
+                await ac.follow(jid, timeout=1)
+        t0 = time.monotonic()
+        asyncio.run(main())
+        self.assertLess(time.monotonic() - t0, 6)
+
     def test_an_interrupted_durable_delivery_cancels_before_the_store_copy_ends(self):
         t = relay.Transfer(relay.TRANSPORT_RELAY, relay.INPUTS_DURABLE, [], "p")
         t.relay = True
@@ -438,13 +637,9 @@ class Limits(Coordinator):
         with self.assertRaises(ValueError):
             c.wait(job["id"], timeout=float("nan"))
 
-    def test_reserved_key_suffixes_are_refused(self):
-        c = self.client()
-        for key in ("a:setup", "a:setup:2", "a:cpu", "a\n"):
-            with self.assertRaises(ValueError, msg=key):
-                c.run("echo", idempotency_key=key)
-        for key in ("a:setupx", "setup", "a:cpus", "a:setup:x"):
-            self.assertEqual(C.check_idempotency_key(key), key)
+    def test_keys_with_a_trailing_newline_are_refused(self):
+        with self.assertRaises(ValueError):
+            self.client().run("echo", idempotency_key="a\n")
         self.assertEqual(self.st.jobs, {})
 
     def test_a_storage_error_body_is_not_copied_into_the_error(self):
@@ -502,6 +697,69 @@ class Limits(Coordinator):
         self.assertIs(a, b)
         self.assertIsNot(a, other)
         self.assertIsNot(a, c._transfer(up, "auto", None, {"project_id": "p1"}, key="item-1"))
+
+
+class BatchStops(Coordinator):
+    def test_a_replay_submitted_after_another_items_error_is_not_cancelled(self):
+        # Node's detach: an earlier delivery made item-1's job; item-0's 400 stops the batch
+        # while item-1's submit (a replay of that job) is still on its way.
+        for gpu in (False, True):
+            with self.subTest(gpu=gpu):
+                self.st.jobs.clear()
+                self.st.keys.clear()
+                self.st.hooks.clear()
+                extra = {"gpu": True, "packages": ["numpy"]} if gpu else {}
+                prev = self.client().run("python b.py", idempotency_key="item-1", **extra)
+                self.st.jobs[prev.id]["status"] = "running"
+                gate = threading.Event()
+
+                def post(h, body):
+                    key = h.headers.get("Idempotency-Key")
+                    if h.path.split("?")[0] != "/v1/jobs":
+                        return None
+                    if key == "item-0":
+                        return 400, {"error": {"code": "invalid", "message": "bad item 0"}}, {}
+                    if key == "item-1":
+                        gate.wait(5)
+                    return None
+                self.st.hooks[("POST", "/v1/jobs")] = post
+                threading.Timer(0.2, gate.set).start()
+                threading.Timer(0.6, lambda: self.st.jobs[prev.id].update(status="succeeded")).start()
+                with self.assertRaises(PogoroError) as cm:
+                    self.client(sleep=lambda s: time.sleep(0.05)).run_many(
+                        [dict(command="python a.py", idempotency_key="item-0", **extra),
+                         dict(command="python b.py", idempotency_key="item-1", **extra)], parallel=2, timeout=10)
+                self.assertEqual(cm.exception.status, 400)
+                self.assertEqual(self.st.jobs[prev.id]["status"], "succeeded")
+                self.assertEqual(self.cancels(), [])
+
+    def test_the_budget_still_cancels_after_another_items_error(self):
+        # Node's stoporder (b): after a 400 stopped the batch, a sibling's cost passes the budget.
+        polls = {"n": 0}
+
+        def post(h, body):
+            if h.path.split("?")[0] == "/v1/jobs" and "bad" in " ".join(body["command"]):
+                time.sleep(0.05)
+                return 400, {"error": {"code": "invalid", "message": "bad"}}, {}
+            return None
+
+        def get(h, b):
+            j = self.st.jobs.get(h.path.split("?")[0].rsplit("/", 1)[1])
+            if j and "cheap" in " ".join(j["command"]):
+                polls["n"] += 1
+                if polls["n"] > 3:
+                    j.update(status="succeeded", cost_micros=5_000_000, running_cost_micros=5_000_000, exit_code=0)
+            return None
+        self.st.hooks[("POST", "/v1/jobs")] = post
+        self.st.hooks[("GET", "/v1/jobs/")] = get
+        t0 = time.monotonic()
+        with self.assertRaises(PogoroError) as cm:
+            self.client(sleep=lambda s: time.sleep(0.02)).run_many(
+                ["echo bad", "echo cheap", "sleep 999"], parallel=3, max_cost_usd=1, timeout=10)
+        self.assertLess(time.monotonic() - t0, 5)  # cancelled by the budget, not its own timeout
+        self.assertEqual(cm.exception.status, 400)  # the first error is the one raised
+        (slow,) = [j for j in self.st.jobs.values() if "999" in " ".join(j["command"])]
+        self.assertEqual(slow["status"], "cancelled")
 
 
 class BoundedOutput(unittest.TestCase):
