@@ -15,14 +15,18 @@
 - A setup job whose status is `lost` or `preempted` is still used: the
   coordinator requeues both, so they no longer move a call to the next setup
   key (`:2`, `:3`) or, on a redelivery, to the next key's lookup.
-  `TERMINAL_STATUSES` is unchanged.
+  `TERMINAL_STATUSES` is unchanged. A redelivery whose earlier submit came
+  from an older client that treated a lost or preempted setup job as dead
+  (and moved to `:2`) may raise `IdempotencyKeyReused` while that setup job
+  is lost or preempted.
 
 ### Documentation
 
 - The coordinator answers a key that has no record of its own with the job
   stored under `key:cpu` (where 0.5.0 sent the CPU fallback), whatever the
   body. So until that record expires, a call with such a key for another job
-  gets that CPU job back (`job.replayed` True), and nothing is submitted. The
+  gets that CPU job back (`job.replayed` True), and no job of the caller's is
+  submitted, but a GPU call with packages may first send its setup job. The
   README and the 0.5.1 notes said a later call with the key for another job
   never gets the earlier job; that holds for the SDK's own resend only.
 - A redelivery whose setup job failed: preparing it may first send the next

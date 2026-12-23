@@ -421,8 +421,9 @@ job.replayed    # True when this key had already made this job
   own, whatever the body: until that `key:cpu` record expires (24 hours), a
   call with `key` for another job (another command, packages or options, a
   CPU job, a `submit` body) also gets that CPU job back, with `job.replayed`
-  True, and nothing is submitted. `job.fallback` is set only when the body
-  was for a GPU. Use a new key for another job.
+  True, and no job of the caller's is submitted, but a GPU call with packages
+  may first send its setup job. `job.fallback` is set only when the body was
+  for a GPU. Use a new key for another job.
 - A GPU job's setup job has its own key, from its package set. Retrying with
   your key after that setup job succeeded (say after a restart) builds a body
   that no longer waits for it; on `IdempotencyKeyReused` the SDK sends the body
@@ -452,7 +453,10 @@ job.replayed    # True when this key had already made this job
   `cancelled`, with `failure_reason` `dependency_failed` (the coordinator
   cancels a job whose setup job failed).
 - A setup job that is `lost` or `preempted` is still used: the coordinator
-  requeues it, so it is not counted as failed.
+  requeues it, so it is not counted as failed. A redelivery whose earlier
+  submit came from an older client that treated a lost or preempted setup job
+  as dead (and moved to `:2`) may raise `IdempotencyKeyReused` while that
+  setup job is lost or preempted.
 - In `run_many`, give each item its own key in its dict.
 - `client.submit(body, idempotency_key=...)` sends a body from `prepare` or
   `plan` the same way.
