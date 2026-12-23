@@ -30,6 +30,9 @@ class DocsClaims(unittest.TestCase):
         self.assertIn("It does so whatever the body, so a call with that key for another job gets that CPU "
                       "job back too", self.changelog)
         self.assertIn("(except a key that only a 0.5.0 CPU fallback used; see below)", self.readme)
+        self.assertNotIn("(a different body) still raises `IdempotencyKeyReused`. Use a new key", self.changelog)
+        self.assertIn("still raises `IdempotencyKeyReused` (unless the key's only record is a 0.5.0 `key:cpu` "
+                      "fallback", self.changelog)
         self.assertIn("whatever the body", flat(C.Client.run.__doc__ or ""))
 
     def test_a_redelivery_whose_setup_job_failed_is_described_fully(self):

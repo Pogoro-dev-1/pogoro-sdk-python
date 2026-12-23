@@ -205,8 +205,10 @@
   `idempotency_key_reused` (the first one also sends the setup job of those
   packages under its new key); use a new key for that job.
 - Remaining edge: a keyed submit whose packages or options changed between
-  tries (a different body) still raises `IdempotencyKeyReused`. Use a new
-  key for a changed job.
+  tries (a different body) still raises `IdempotencyKeyReused` (unless the
+  key's only record is a 0.5.0 `key:cpu` fallback, whose CPU job the
+  coordinator returns whatever the body; corrected in 0.5.2). Use a new key
+  for a changed job.
 - `Retry-After` is honoured only up to `retry_max`, and only as plain ASCII
   delay-seconds. HTTP dates and negative, infinite, NaN, `1_000`,
   non-ASCII-digit and unreadable values are ignored.

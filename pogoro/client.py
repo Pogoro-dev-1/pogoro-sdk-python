@@ -2110,10 +2110,10 @@ class _Setups:
         of its key; one that makes a job ends the lookup (the earlier submit cannot
         have waited for it), and that job is left to run like any setup job. A
         later key is tried only after one that ended (failed, cancelled,
-        unknown or succeeded): no SDK sends `:n+1` while `:n` is queued,
-        running, lost or preempted (the server requeues those two). Any error
-        but the replay itself (a 429, 408, key limit, failed status read) is
-        raised, never read as "none"."""
+        unknown or succeeded): this SDK sends `:n+1` only after `:n` has
+        ended, never while it is queued, running, lost or preempted (the
+        server requeues those two). Any error but the replay itself (a 429,
+        408, key limit, failed status read) is raised, never read as "none"."""
         with self.lock:
             got = self.ready.get(key)
             passed = self.passed.get(sent_setup, ()) if sent_setup else ()
