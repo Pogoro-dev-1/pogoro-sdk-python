@@ -6,8 +6,8 @@
   "platforms": [
     {
       "platform": "any",
-      "sha256": "7fc61b2aac4e474963dc48b681e3f45949faddd529cf0f240a8d6d6125ee2ab5",
-      "size": 155428
+      "sha256": "e14d915487d67c28ba772524157298fdd914b3ab27bdf51709258ec58897d0f6",
+      "size": 155520
     }
   ],
   "entrypoint": "pogoro-0.5.2-py3-none-any.whl",
