@@ -455,8 +455,9 @@ job.replayed    # True when this key had already made this job
 - A setup job that is `lost` or `preempted` is still used: the coordinator
   requeues it, so it is not counted as failed. A redelivery whose earlier
   submit came from an older client that treated a lost or preempted setup job
-  as dead (and moved to `:2`) may raise `IdempotencyKeyReused` while that
-  setup job is lost or preempted.
+  as dead (and moved to `:2`) may raise `IdempotencyKeyReused` until that
+  setup job ends (while it is lost, preempted, or requeued and not yet
+  finished).
 - In `run_many`, give each item its own key in its dict.
 - `client.submit(body, idempotency_key=...)` sends a body from `prepare` or
   `plan` the same way.

@@ -17,8 +17,8 @@
   key (`:2`, `:3`) or, on a redelivery, to the next key's lookup.
   `TERMINAL_STATUSES` is unchanged. A redelivery whose earlier submit came
   from an older client that treated a lost or preempted setup job as dead
-  (and moved to `:2`) may raise `IdempotencyKeyReused` while that setup job
-  is lost or preempted.
+  (and moved to `:2`) may raise `IdempotencyKeyReused` until that setup job
+  ends (while it is lost, preempted, or requeued and not yet finished).
 
 ### Documentation
 
