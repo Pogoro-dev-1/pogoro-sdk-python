@@ -23,7 +23,7 @@ mypy --strict pogoro
   `twine check --strict`, and updates the hashes in `marketplace/`.
 - `make publish` uploads `dist/` as `make dist` left it. It does not rebuild,
   and it refuses unless `dist/` holds just the wheel and sdist whose hashes
-  are in `marketplace/`.
+  are in the committed `marketplace/`.
 
 ## Style
 

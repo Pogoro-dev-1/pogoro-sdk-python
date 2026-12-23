@@ -180,7 +180,11 @@ class MakefileTest(unittest.TestCase):
         prereqs, body = self.recipe("publish")
         self.assertEqual(prereqs, "")
         self.assertNotIn("-m build", body)
-        self.assertLess(body.index("sdk-release.py --check"), body.index("twine upload"))
+        upload = body.index("twine upload")
+        self.assertLess(body.index("sdk-release.py --check"), upload)
+        # `make dist` rewrites marketplace/, so --check alone would pass any
+        # fresh build: the pins it reads must be the committed ones.
+        self.assertLess(body.index("git diff --quiet HEAD -- marketplace/"), upload)
 
     def test_dist_normalizes_the_sdist_before_checking_and_pinning(self):
         _, body = self.recipe("dist")

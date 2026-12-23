@@ -43,8 +43,8 @@
   every member's time to `SOURCE_DATE_EPOCH`, clears owners, fixes modes and
   order, and fixes the gzip header. Before, each build had a new sdist sha256,
   so a rebuild broke the sdist hash pinned in `marketplace/`. `make publish`
-  no longer rebuilds: it uploads `dist/` only when its hashes are the pinned
-  ones.
+  no longer rebuilds: it uploads `dist/` only when its hashes are the ones
+  pinned in the committed `marketplace/`.
 
 ## 0.5.1 (2026-12-20)
 

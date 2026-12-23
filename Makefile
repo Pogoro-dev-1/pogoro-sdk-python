@@ -30,9 +30,11 @@ dist:
 
 # Upload dist/ exactly as `make dist` left it, with a PyPI API token in
 # TWINE_PASSWORD; without it nothing is uploaded. It does not rebuild, and it
-# refuses unless dist/ holds just the wheel and sdist pinned in marketplace/.
+# refuses unless dist/ holds just the wheel and sdist pinned in the committed
+# marketplace/ (`make dist` rewrites the pins, so they must match HEAD).
 publish:
 	@test -n "$$TWINE_PASSWORD" || { echo "publish: set TWINE_PASSWORD to a PyPI API token" >&2; exit 2; }
+	@git diff --quiet HEAD -- marketplace/ || { echo "publish: marketplace/ differs from HEAD; commit the pins, or upload the build they pin" >&2; exit 2; }
 	@work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; \
 	python3 scripts/sdk-release.py --check $(DIST) && \
 	python3 -m venv "$$work/venv" && \
