@@ -37,6 +37,15 @@
 - A docstring said a job's outputs are listed from the moment it starts.
   The server lists an output's artifact only once its job has succeeded.
 
+### Build
+
+- `make dist` now writes the same sdist bytes for the same source: it sets
+  every member's time to `SOURCE_DATE_EPOCH`, clears owners, fixes modes and
+  order, and fixes the gzip header. Before, each build had a new sdist sha256,
+  so a rebuild broke the sdist hash pinned in `marketplace/`. `make publish`
+  no longer rebuilds: it uploads `dist/` only when its hashes are the pinned
+  ones.
+
 ## 0.5.1 (2026-12-20)
 
 ### Security

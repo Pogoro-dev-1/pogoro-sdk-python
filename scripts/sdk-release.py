@@ -2,43 +2,123 @@
 """Pin the marketplace `pogoro.python` seed listing to a built SDK release.
 
 usage: sdk-release.py DIST_DIR
+       sdk-release.py --normalize DIST_DIR
+       sdk-release.py --check DIST_DIR
 
-Reads the wheel and sdist `make dist` built, and writes
+With DIST_DIR alone, reads the wheel and sdist `make dist` built, and writes
 marketplace/requirements.txt (pogoro==VERSION with both sha256
 hashes, for pip --require-hashes) and pgr-tool.json (the listing manifest,
-whose platform digest is the wheel's). Stdlib only; never uploads anything.
+whose platform digest is the wheel's).
+
+--normalize rewrites the sdist so that the same source gives the same bytes:
+every member's mtime is SOURCE_DATE_EPOCH (default 1767225600), owners are
+cleared, modes are 0o755 or 0o644, members are sorted by name, and the gzip
+header carries no name and the same time. setuptools takes the member mtimes
+from the checkout and the gzip time from the clock, so without this each
+build of the sdist has a new sha256.
+
+--check exits non-zero unless DIST_DIR holds just the wheel and the sdist and
+their sha256 hashes are the ones pinned in marketplace/. `make publish` runs
+it, so what is uploaded is what the listing pins.
+
+Stdlib only; never uploads anything.
 """
+import gzip
 import hashlib
+import io
 import json
+import os
 import re
 import sys
+import tarfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SDK = ROOT
+DEFAULT_EPOCH = 1767225600
 
 
-def main(argv):
-    if len(argv) != 2:
-        raise SystemExit(__doc__)
-    dist = Path(argv[1])
+def version():
     # One source of truth: pogoro/_version.py (pyproject.toml reads it too).
-    version = re.search(r'__version__ = "([^"]+)"', (SDK / "pogoro" / "_version.py").read_text()).group(1)
-    wheels = sorted(dist.glob(f"pogoro-{version}-py3-none-any.whl"))
-    sdists = sorted(dist.glob(f"pogoro-{version}.tar.gz"))
+    return re.search(r'__version__ = "([^"]+)"', (SDK / "pogoro" / "_version.py").read_text()).group(1)
+
+
+def artifacts(dist, ver):
+    """The wheel and the sdist for ver in dist."""
+    wheels = sorted(dist.glob(f"pogoro-{ver}-py3-none-any.whl"))
+    sdists = sorted(dist.glob(f"pogoro-{ver}.tar.gz"))
     if len(wheels) != 1 or len(sdists) != 1:
-        raise SystemExit(f"want one wheel and one sdist for {version} in {dist}")
-    digest = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in wheels + sdists}
-    wheel = wheels[0]
-    out = SDK / "marketplace"
+        raise SystemExit(f"want one wheel and one sdist for {ver} in {dist}")
+    return wheels[0], sdists[0]
+
+
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def normalize_sdist(path, epoch):
+    """Rewrite the sdist at path in place with fixed metadata (see --normalize)."""
+    members = []
+    with tarfile.open(path, "r:gz") as src:
+        for info in src.getmembers():
+            if not (info.isfile() or info.isdir()):
+                raise SystemExit(f"{path}: unexpected member {info.name!r}")
+            data = src.extractfile(info).read() if info.isfile() else None
+            members.append((info, data))
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as dst:
+        for info, data in sorted(members, key=lambda m: m[0].name):
+            out = tarfile.TarInfo(info.name)
+            out.type = info.type
+            out.mtime = epoch
+            out.uid = out.gid = 0
+            out.uname = out.gname = ""
+            out.mode = 0o755 if info.isdir() or info.mode & 0o111 else 0o644
+            if data is None:
+                dst.addfile(out)
+            else:
+                out.size = len(data)
+                dst.addfile(out, io.BytesIO(data))
+    raw = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=9, mtime=epoch) as gz:
+        gz.write(buf.getvalue())
+    path.write_bytes(raw.getvalue())
+
+
+def pinned(out):
+    """The sha256 hashes marketplace/requirements.txt and pgr-tool.json pin."""
+    reqs = re.findall(r"--hash=sha256:([0-9a-f]{64})", (out / "requirements.txt").read_text())
+    manifest = json.loads((out / "pgr-tool.json").read_text())
+    return reqs, [p["sha256"] for p in manifest["platforms"]]
+
+
+def check(dist, out, ver):
+    """Exit non-zero unless dist holds just the pinned wheel and sdist for ver."""
+    wheel, sdist = artifacts(dist, ver)
+    extra = sorted(p.name for p in dist.iterdir() if p not in (wheel, sdist))
+    if extra:
+        raise SystemExit(f"{dist} holds files other than the release: {', '.join(extra)}")
+    reqs, platforms = pinned(out)
+    want = [sha256(wheel), sha256(sdist)]
+    if reqs != want or platforms != want[:1]:
+        raise SystemExit(f"{dist} does not match the hashes pinned in {out}: run make dist and commit the pins, "
+                         f"or rebuild nothing and upload the artifacts that were pinned\n"
+                         f"  built:  {' '.join(want)}\n  pinned: {' '.join(reqs)}")
+    for p, d in zip((wheel, sdist), want):
+        print(f"{p.name} sha256:{d} (pinned)")
+
+
+def pin(dist, out, ver):
+    wheel, sdist = artifacts(dist, ver)
+    digest = {p: sha256(p) for p in (wheel, sdist)}
     out.mkdir(exist_ok=True)
     (out / "requirements.txt").write_text(
         "# Generated by scripts/sdk-release.py from the PyPI release artifacts. Install with:\n"
         "#   pip install --require-hashes --no-deps -r requirements.txt\n"
-        f"pogoro=={version} --hash=sha256:{digest[wheel]} --hash=sha256:{digest[sdists[0]]}\n")
+        f"pogoro=={ver} --hash=sha256:{digest[wheel]} --hash=sha256:{digest[sdist]}\n")
     manifest = {
         "name": "pogoro.python",
-        "version": version,
+        "version": ver,
         "kind": "python-wheel",
         "description": "Run Python functions as Pogoro jobs inline from your code. "
                        "Installs the pogoro package from PyPI, pinned by version and hash. "
@@ -48,11 +128,25 @@ def main(argv):
         "license": "Apache-2.0",
         "permissions": ["jobs:write"],
         "telemetry": False,
-        "homepage": f"https://pypi.org/project/pogoro/{version}/",
+        "homepage": f"https://pypi.org/project/pogoro/{ver}/",
     }
     (out / "pgr-tool.json").write_text(json.dumps(manifest, indent=2) + "\n")
     for p, d in digest.items():
         print(f"{p.name} sha256:{d}")
+
+
+def main(argv):
+    args = argv[1:]
+    mode = args.pop(0) if args and args[0] in ("--normalize", "--check") else None
+    if len(args) != 1:
+        raise SystemExit(__doc__)
+    dist, ver, out = Path(args[0]), version(), SDK / "marketplace"
+    if mode == "--normalize":
+        normalize_sdist(artifacts(dist, ver)[1], int(os.environ.get("SOURCE_DATE_EPOCH") or DEFAULT_EPOCH))
+    elif mode == "--check":
+        check(dist, out, ver)
+    else:
+        pin(dist, out, ver)
 
 
 if __name__ == "__main__":

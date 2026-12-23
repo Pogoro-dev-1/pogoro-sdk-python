@@ -18,8 +18,12 @@ mypy --strict pogoro
 - Python 3.9 is the oldest supported version; do not use newer syntax or
   library features without a fallback.
 - `make dist` builds the wheel and sdist with the hash-pinned tools in
-  `requirements-release.txt`, checks them with `twine check --strict`, and
-  updates the hashes in `marketplace/`.
+  `requirements-release.txt`, rewrites the sdist with fixed times and owners
+  so that the same source gives the same bytes, checks them with
+  `twine check --strict`, and updates the hashes in `marketplace/`.
+- `make publish` uploads `dist/` as `make dist` left it. It does not rebuild,
+  and it refuses unless `dist/` holds just the wheel and sdist whose hashes
+  are in `marketplace/`.
 
 ## Style
 
