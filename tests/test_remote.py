@@ -331,6 +331,7 @@ class Compatibility(unittest.TestCase):
         self.assertEqual(single, pogoro.__version__)
         from pogoro.client import USER_AGENT
         self.assertEqual(USER_AGENT, "pogoro-python/" + pogoro.__version__)
+        self.assertEqual(USER_AGENT, "pogoro-python/0.5.2")
         self.assertIn("Typing :: Typed", text)
         readme = (ROOT / "README.md").read_text()
         self.assertIn("third-party hosts", readme)

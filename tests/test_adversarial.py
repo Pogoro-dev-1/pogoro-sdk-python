@@ -864,6 +864,130 @@ class SetupJobs(Coordinator):
                 self.assertTrue(again.replayed)
                 self.assertEqual(len(self.gpu_jobs()), 1)
 
+    # -- 0.5.2 -------------------------------------------------------------
+    def replay_answer(self, answer):
+        """Answer the first GPU submit with a replay of `answer`."""
+        job = dict({"id": "jr", "status": "queued", "image": "x"}, **answer)
+        self.hook_gpu_post(lambda h, b, n: (201, job, {"Idempotent-Replayed": "true"}) if n == 1 else None)
+
+    def test_a_replayed_gpu_job_of_a_newer_class_is_not_a_cpu_fallback(self):
+        # The server's GPU classes are rows and can grow; every one starts with "gpu.".
+        for cls in ("gpu.xl", "gpu.h100"):
+            with self.subTest(cls=cls):
+                self.st.hooks.clear()
+                self.replay_answer({"class": cls})
+                job = self.run_gpu("new-" + cls)
+                self.assertEqual((job.replayed, job.job_class, job.fallback), (True, cls, ""))
+                self.assertTrue(job.setup_job)
+                self.assertEqual(job.setup_job, self.setup_jobs()[0]["id"])
+
+    def test_a_replay_without_a_class_is_a_cpu_job_only_when_it_has_cpus(self):
+        # The same rule as the Rust SDK: an empty class with cpu > 0 is a CPU
+        # job; with neither, the answer is left unlabelled.
+        cases = (({"class": "", "cpu": 2}, True), ({"cpu": 1}, True), ({"class": "", "cpu": 0}, False),
+                 ({}, False), ({"class": None}, False), ({"class": "cpu.l", "cpu": 4}, True))
+        for i, (answer, cpu_job) in enumerate(cases):
+            with self.subTest(answer=answer):
+                self.st.hooks.clear()
+                self.replay_answer(answer)
+                job = self.run_gpu("cls-%d" % i)
+                self.assertTrue(job.replayed)
+                if cpu_job:
+                    self.assertIn("ran on CPUs", job.fallback)
+                    self.assertEqual(job.setup_job, "")
+                else:
+                    self.assertEqual(job.fallback, "")
+                    self.assertTrue(job.setup_job)
+
+    def test_a_submit_body_of_a_newer_gpu_class_is_labelled_when_a_cpu_job_comes_back(self):
+        self.replay_answer({"class": "", "cpu": 2})
+        job = self.client().submit({"image": "x", "command": ["y"], "class": "gpu.xl"}, idempotency_key="S")
+        self.assertTrue(job.replayed)
+        self.assertIn("ran on CPUs", job.fallback)
+
+    def test_a_lost_or_preempted_setup_job_is_still_used(self):
+        # The server requeues lost and preempted jobs: such a setup job will
+        # still run, so the next call waits for it instead of sending :2.
+        for status in ("lost", "preempted"):
+            with self.subTest(status=status):
+                self.st.jobs.clear()
+                self.st.keys.clear()
+                self.st.seen.clear()
+                first = self.run_gpu("L1-" + status)
+                (s1,) = self.setup_jobs()
+                s1["status"] = status
+                second = self.run_gpu("L2-" + status)
+                self.assertEqual(second.setup_job, first.setup_job)
+                self.assertEqual(set(self.setup_posts()), {setup_idempotency_key(s1["body"])})
+                self.assertEqual(len(self.setup_jobs()), 1)
+                self.assertEqual(self.cancels(), [])
+
+    def test_the_reused_key_lookup_stops_at_a_lost_or_preempted_setup_job(self):
+        # As test_a_misused_key_makes_at_most_one_setup_job_per_redelivery, with
+        # the :2 that the first lookup made then lost or preempted (requeued,
+        # so nobody may go on to :3).
+        for status in ("lost", "preempted"):
+            with self.subTest(status=status):
+                self.st.jobs.clear()
+                self.st.keys.clear()
+                self.st.artifacts = []
+                self.st.hooks.clear()
+                self.run_gpu("warm")
+                self.store_packages()
+                self.st.submit("taken", {"image": "other", "command": ["x"], "class": "gpu.s"})
+                with self.assertRaises(IdempotencyKeyReused):
+                    self.run_gpu("taken")
+                self.assertEqual(len(self.setup_jobs()), 2)
+                (s2,) = [j for j in self.setup_jobs() if j["status"] == "queued"]
+                s2["status"] = status
+                for _ in range(3):
+                    with self.assertRaises(IdempotencyKeyReused):
+                        self.run_gpu("taken")
+                self.assertEqual(len(self.setup_jobs()), 2)
+                self.assertNotIn(setup_idempotency_key(s2["body"], 3), self.setup_posts())
+
+    def test_a_redelivery_after_all_three_setup_keys_failed_raises_setup_failed(self):
+        # README: preparing a redelivery whose setup job failed may first send
+        # the next setup key; once :1-:3 have all failed it raises setup_failed.
+        job = self.run_gpu("F")
+        body = self.st.jobs[job.setup_job]["body"]
+        for n in (2, 3):
+            for s in self.setup_jobs():
+                s["status"] = "failed"
+            again = self.run_gpu("F")
+            self.assertEqual((again.replayed, again.id, again.setup_job), (True, job.id, job.setup_job))
+            self.assertEqual(self.setup_posts()[-1], setup_idempotency_key(body, n))
+            self.assertEqual(len(self.setup_jobs()), n)
+        for s in self.setup_jobs():
+            s["status"] = "failed"
+        self.st.seen.clear()
+        with self.assertRaises(PogoroError) as cm:
+            self.run_gpu("F")
+        self.assertEqual(cm.exception.code, "setup_failed")
+        self.assertEqual([x for x in self.st.seen if x["key"] == "F"], [])  # the job is not sent again
+        self.assertEqual(len(self.setup_jobs()), 3)
+        # The coordinator cancels the job (dependency_failed); wait shows it.
+        self.st.jobs[job.id].update(status="cancelled", failure_reason="dependency_failed")
+        done = self.client().wait(job.id, timeout=5, poll=0.01)
+        self.assertEqual((done.status, done.failure_reason), ("cancelled", "dependency_failed"))
+        self.assertEqual(self.cancels(), [])
+
+    def test_a_key_with_only_a_050_cpu_fallback_answers_any_body_with_that_job(self):
+        # README: the coordinator answers a key with no record of its own with
+        # the job under key:cpu, whatever the body: another job gets it back.
+        from tests._coordinator import cpu_fallback_key
+        _, cpu, _ = self.st.submit(cpu_fallback_key("Z"), {"image": "python:3.12-slim", "command": ["y"]})
+        n = len(self.st.jobs)
+        c = self.client()
+        other = c.run("python other.py", idempotency_key="Z")
+        self.assertEqual((other.replayed, other.id, other.fallback), (True, cpu["id"], ""))
+        sub = c.submit({"image": "python:3.12-slim", "command": ["z"]}, idempotency_key="Z")
+        self.assertEqual((sub.replayed, sub.id, sub.fallback), (True, cpu["id"], ""))
+        gpu = self.run_gpu("Z", cmd="python third.py")
+        self.assertEqual((gpu.replayed, gpu.id), (True, cpu["id"]))
+        self.assertIn("ran on CPUs", gpu.fallback)
+        self.assertEqual(len(self.st.jobs) - n, len(self.setup_jobs()))  # only the GPU body's setup job
+
 
 class Cancels(Coordinator):
     def running(self):

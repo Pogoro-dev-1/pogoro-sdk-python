@@ -553,7 +553,9 @@ class Client:
         to dedupe your own retries too, such as a queue message id: within 24
         hours the same key and the same job return the job already made
         (`job.replayed`), and the same key with a different job raises
-        `IdempotencyKeyReused`.
+        `IdempotencyKeyReused`. (A key with no record of its own whose 0.5.0
+        CPU fallback is stored under `key:cpu` is answered by the coordinator
+        with that CPU job, whatever the body.)
 
         `uploads={"data.csv": "/work/data.csv"}` (local file to job path, or a
         list of such pairs) hands local files to the job. With
@@ -735,10 +737,10 @@ class Client:
             data, headers, setup_job = got
         job = _job(data)
         replayed = str((headers or {}).get(REPLAYED_HEADER) or "").strip().lower() == "true"
-        if replayed and body.get("class") in GPU_CLASSES and job.job_class not in GPU_CLASSES:
-            # A CPU job (it has no class) for a GPU body: an earlier submit with
-            # this key fell back, or the coordinator answered a key with no
-            # record of its own with the job under its 0.5.0 fallback key (key:cpu).
+        if replayed and str(body.get("class") or "").startswith("gpu.") and _is_cpu_job(job):
+            # A CPU job for a GPU body: an earlier submit with this key fell
+            # back, or the coordinator answered a key with no record of its own
+            # with the job under its 0.5.0 fallback key (key:cpu).
             fallback = fallback or "an earlier submit with this idempotency key ran on CPUs"
         if fallback:
             setup_job = ""  # a CPU job waits for no setup job
@@ -825,7 +827,9 @@ class Client:
 
     def _artifacts_ready(self, project_id: str, names: Sequence[str]) -> bool:
         """Whether every named artifact exists in the project and its file was
-        written (a job's output is listed from the moment the job starts).
+        written. The server lists a job's output only once that job has
+        succeeded (it publishes the artifact row then), so a setup job still
+        queued or running has no row yet.
 
         Only a definite answer says no: a name missing from the listing, or a
         404 for its file (or a 403 whose S3 code is NoSuchKey). A 403 otherwise
@@ -1972,12 +1976,25 @@ def _setup_now(client: "Client", job: Job) -> Optional[Job]:
         raise
 
 
+# Statuses the coordinator requeues (the host was lost, or the job was
+# preempted): the job runs again, so a setup job in one is still alive. They
+# stay in TERMINAL_STATUSES for waits, which end on them.
+_REQUEUED_STATUSES = frozenset({"lost", "preempted"})
+
+
+def _setup_ended(job: Job) -> bool:
+    """Whether a setup job has ended for good: succeeded, failed, cancelled (or
+    another end the server does not requeue). Lost and preempted have not."""
+    return job.done and job.status not in _REQUEUED_STATUSES
+
+
 def _setup_alive(client: "Client", job: Job, stored: Optional[Callable[[], bool]] = None) -> bool:
-    """Whether a setup job can still give its packages: queued, running or
-    succeeded. Failed, cancelled (or another end without success) and 404 are
-    not, nor (with `stored`) one that succeeded but whose packages are gone."""
+    """Whether a setup job can still give its packages: queued, running,
+    lost or preempted (the server requeues those two) or succeeded. Failed,
+    cancelled (or another end without success) and 404 are not, nor (with
+    `stored`) one that succeeded but whose packages are gone."""
     now = _setup_now(client, job)
-    if now is None or (now.done and not now.succeeded):
+    if now is None or (_setup_ended(now) and not now.succeeded):
         return False
     return not (now.succeeded and stored is not None and not stored())
 
@@ -2093,9 +2110,10 @@ class _Setups:
         of its key; one that makes a job ends the lookup (the earlier submit cannot
         have waited for it), and that job is left to run like any setup job. A
         later key is tried only after one that ended (failed, cancelled,
-        unknown or succeeded): no SDK sends `:n+1` while `:n` is queued or
-        running. Any error but the replay itself (a 429, 408, key limit,
-        failed status read) is raised, never read as "none"."""
+        unknown or succeeded): no SDK sends `:n+1` while `:n` is queued,
+        running, lost or preempted (the server requeues those two). Any error
+        but the replay itself (a 429, 408, key limit, failed status read) is
+        raised, never read as "none"."""
         with self.lock:
             got = self.ready.get(key)
             passed = self.passed.get(sent_setup, ()) if sent_setup else ()
@@ -2120,8 +2138,8 @@ class _Setups:
             if done is not None:
                 return done
             now = _setup_now(client, job)
-            if now is not None and not now.done:
-                return None  # queued or running: nobody went on to the next key
+            if now is not None and not _setup_ended(now):
+                return None  # queued, running, lost or preempted: nobody went on to the next key
         return None
 
     @staticmethod
@@ -2137,6 +2155,17 @@ class _Setups:
         except IdempotencyKeyReused:
             return None
         return data, headers, setup
+
+
+def _is_cpu_job(job: Job) -> bool:
+    """Whether a job answer is a CPU job (the same rule as the Rust SDK). A GPU
+    job's class always starts with `gpu.` (the server's classes can grow, so
+    not a fixed list); an empty class is a job sized by CPUs and RAM, which
+    its CPUs then show. An answer with neither is not called a CPU job."""
+    job_class = str(job.job_class or "")
+    if not job_class:
+        return job.cpu > 0
+    return not job_class.startswith("gpu.")
 
 
 def fallback_idempotency_key(key: str) -> str:

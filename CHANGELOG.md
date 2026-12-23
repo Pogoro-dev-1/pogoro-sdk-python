@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.5.2 (2026-12-22)
+
+### Fixed
+
+- A replayed answer is taken for a CPU job (the CPU fallback of an earlier
+  submit, `job.fallback` set and no `setup_job`) only when its class does not
+  start with `gpu.`, or it has no class and its CPUs are above 0, as in the
+  Rust SDK. Before, any class outside `gpu.s`, `gpu.m` and `gpu.l` counted as
+  a CPU job, so a replay of a GPU job of a newer class lost its `setup_job`
+  and was said to have run on CPUs. An answer with neither a class nor CPUs
+  is left unlabelled. A `submit` body whose class starts with `gpu.` is
+  checked the same way.
+- A setup job whose status is `lost` or `preempted` is still used: the
+  coordinator requeues both, so they no longer move a call to the next setup
+  key (`:2`, `:3`) or, on a redelivery, to the next key's lookup.
+  `TERMINAL_STATUSES` is unchanged.
+
+### Documentation
+
+- The coordinator answers a key that has no record of its own with the job
+  stored under `key:cpu` (where 0.5.0 sent the CPU fallback), whatever the
+  body. So until that record expires, a call with such a key for another job
+  gets that CPU job back (`job.replayed` True), and nothing is submitted. The
+  README and the 0.5.1 notes said a later call with the key for another job
+  never gets the earlier job; that holds for the SDK's own resend only.
+- A redelivery whose setup job failed: preparing it may first send the next
+  setup key (`:2`, `:3`), and once `:1` to `:3` have all failed it raises
+  `setup_failed`. The job it gets back reads as first stored (`job.status`
+  is `waiting`); `wait` and `follow` show it `cancelled` with
+  `failure_reason` `dependency_failed`.
+- A docstring said a job's outputs are listed from the moment it starts.
+  The server lists an output's artifact only once its job has succeeded.
+
 ## 0.5.1 (2026-12-20)
 
 ### Security
@@ -115,8 +148,10 @@
     sent again only as the same request with another setup job (built the
     same way, so the same bytes), and only when it is the body this client
     built for that key: a later call with the key for another job (other
-    command, no packages, a `submit` body) raises, and never gets the
-    earlier job.
+    command, no packages, a `submit` body) raises, and the SDK's resend never
+    gets it the earlier job. (The coordinator itself answers a key that has
+    no record of its own with the job stored under `key:cpu`, whatever the
+    body; see the upgrade note below and 0.5.2.)
   - Redelivering a key after its setup job succeeded (the packages are now
     stored, so the new body has no setup job): the SDK sends the body that
     waited for `pgr-setup:<sha256>`, then `:2`, `:3` (a failed one
@@ -135,7 +170,11 @@
     record, so those replay or are refused and make no job; preparing the
     redelivery may itself have made the next setup job (`:n`).
   - So a redelivery whose setup job failed gets its job back (it does not
-    run: its setup job failed) instead of `idempotency_key_reused`.
+    run: its setup job failed) instead of `idempotency_key_reused`. Preparing
+    it may first send the next setup key (`:2`, `:3`), and once `:1` to `:3`
+    have all failed it raises `setup_failed` instead. The job comes back as
+    first stored (`job.status` reads `waiting`); `wait` and `follow` show it
+    `cancelled` with `failure_reason` `dependency_failed` (corrected in 0.5.2).
   - A key whose earlier submit fell back to CPUs gets its CPU job back,
     before either resend above is tried, so those never make a setup job.
     The GPU body is prepared first, though: when no setup job of its
@@ -155,7 +194,9 @@
   but no longer used. Upgrade note: a key whose CPU fallback ran on 0.5.0
   (under `key:cpu`) and is redelivered on 0.5.1 gets that CPU job back: the
   coordinator answers a key with no record of its own with the job stored
-  under its `key:cpu` key, so nothing new starts. A replayed CPU job for a
+  under its `key:cpu` key, so nothing new starts. It does so whatever the
+  body, so a call with that key for another job gets that CPU job back too
+  (corrected in 0.5.2). A replayed CPU job for a
   GPU body (`gpu=True` or automatic) says so in `job.fallback`, and has no
   `setup_job`.
 - Upgrade note: 0.5.0 and older sent a GPU job's setup job under a random

@@ -44,8 +44,11 @@ class State:
             if self.gpu_refuse and body.get("class", "").startswith("gpu"):
                 return 400, {"error": {"code": "bad_request", "message": "no GPU hosts"}}, {}
             self.n += 1
+            # As the real server does, a job sized by CPUs (no class) answers
+            # with its CPUs (here 1 when the body names none).
             job = {"id": f"j{self.n}" if self.seq_ids else str(uuid.uuid4()), "status": "queued",
                    "image": body.get("image", ""), "class": body.get("class", ""),
+                   "cpu": body.get("cpu") or (0 if body.get("class") else 1),
                    "command": body.get("command", []), "cost_micros": 0, "body": body}
             self.keys[key] = (canon, job)
             self.jobs[job["id"]] = job

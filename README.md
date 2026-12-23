@@ -402,7 +402,8 @@ job.replayed    # True when this key had already made this job
 ```
 
 - Keys are kept for 24 hours, per account. The same key with a different job
-  raises `pogoro.IdempotencyKeyReused`, and that job is not submitted. For a
+  raises `pogoro.IdempotencyKeyReused`, and that job is not submitted (except
+  a key that only a 0.5.0 CPU fallback used; see below). For a
   keyed GPU job with packages, finding out may first send a setup job of
   those packages (see below): at most one per try, and never more than the
   three setup keys of a package set per idempotency window.
@@ -415,7 +416,13 @@ job.replayed    # True when this key had already made this job
   the retry of a call that fell back earlier gets its CPU job back (before any
   setup job lookup below). A call that fell back on 0.5.0 stored its CPU job
   under `key:cpu`; the coordinator answers `key` with that job, so its retry
-  gets it back too (`job.fallback` says it ran on CPUs).
+  gets it back too (`job.fallback` says it ran on CPUs). The coordinator
+  answers every submit with `key` that way while `key` has no record of its
+  own, whatever the body: until that `key:cpu` record expires (24 hours), a
+  call with `key` for another job (another command, packages or options, a
+  CPU job, a `submit` body) also gets that CPU job back, with `job.replayed`
+  True, and nothing is submitted. `job.fallback` is set only when the body
+  was for a GPU. Use a new key for another job.
 - A GPU job's setup job has its own key, from its package set. Retrying with
   your key after that setup job succeeded (say after a restart) builds a body
   that no longer waits for it; on `IdempotencyKeyReused` the SDK sends the body
@@ -429,11 +436,23 @@ job.replayed    # True when this key had already made this job
   job) is sent without the setup job, then waiting for each earlier setup
   job of those packages; those POSTs replay or are refused and make no job,
   though preparing the retry may have sent the next setup job. Only the
-  request that was refused is sent again: a later call with the key for
-  another job is never answered with the earlier job. A retry whose packages
-  or options changed is a different job and raises `IdempotencyKeyReused`;
-  use a new key then. A retry whose setup job failed gets its job back,
-  which does not run.
+  request that was refused is sent again, so the SDK's resend never answers
+  a later call with the key for another job with the earlier job. (The
+  coordinator itself still does for a key that has no record of its own and
+  a 0.5.0 CPU fallback under `key:cpu`, as above: it answers with that CPU
+  job, whatever the body.) A retry whose packages or options changed is a
+  different job and raises `IdempotencyKeyReused`; use a new key then.
+- A retry whose setup job failed gets its job back, which does not run.
+  Preparing the retry finds that setup job dead and moves to the next setup
+  key of the packages (`:2`, then `:3`), which may send one more setup job
+  before the job comes back. Once `:1`, `:2` and `:3` have all failed, the
+  retry raises `PogoroError` with code `setup_failed` instead, and the job
+  is not sent again. The job comes back as it was first stored, so `job.status`
+  reads `waiting`; `wait` and `follow` read it again and show it
+  `cancelled`, with `failure_reason` `dependency_failed` (the coordinator
+  cancels a job whose setup job failed).
+- A setup job that is `lost` or `preempted` is still used: the coordinator
+  requeues it, so it is not counted as failed.
 - In `run_many`, give each item its own key in its dict.
 - `client.submit(body, idempotency_key=...)` sends a body from `prepare` or
   `plan` the same way.
